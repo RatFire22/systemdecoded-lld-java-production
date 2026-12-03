@@ -1,102 +1,339 @@
 package in.systemdecoded.lld.cache;
 
+import java.time.Duration;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
-// O(1) Cache interface & EvictionPolicy Strategy separating eviction mechanics
-// from concurrency control and storage.
+enum EvictionPolicyType {
+    LRU,
+    LFU
+}
+
+// Strategy contract decoupling O(1) eviction mechanics from synchronization and sharding.
 interface EvictionPolicy<K, V> {
     Optional<V> get(K key);
     void put(K key, V value);
+    void put(K key, V value, Duration ttl);
     boolean remove(K key);
-    int size();
     boolean containsKey(K key);
+    int size();
+    int purgeExpired();
 }
 
-// O(1) LRU via HashMap + intrusive doubly-linked list (dummy head/tail sentinels
-// eliminate null-pointer edge cases on head/tail unlink).
-final class LruEvictionPolicy<K, V> implements EvictionPolicy<K, V> {
-    private static final class Node<K, V> {
+// Shared template base for O(1) eviction policies: handles validation, monotonic
+// clock anchoring, lazy + min-heap TTL expiration, and full-cache update semantics.
+abstract class AbstractEvictionPolicy<K, V, N extends AbstractEvictionPolicy.BaseNode<K, V>>
+        implements EvictionPolicy<K, V> {
+
+    static class BaseNode<K, V> {
         final K key;
         V value;
-        Node<K, V> prev;
-        Node<K, V> next;
+        boolean hasTtl;
+        long expireAtNanos;
+        ExpiryToken<BaseNode<?, ?>> expiryToken;
 
-        Node(K key, V value) {
+        BaseNode(K key, V value) {
             this.key = key;
             this.value = value;
         }
     }
 
-    private final int capacity;
-    private final Map<K, Node<K, V>> map = new HashMap<>();
-    private final Node<K, V> head = new Node<>(null, null); // MRU side
-    private final Node<K, V> tail = new Node<>(null, null); // LRU side
+    static final class ExpiryToken<T extends BaseNode<?, ?>> {
+        final T node;
+        final long expireAtNanos;
+        boolean cancelled;
+
+        ExpiryToken(T node, long expireAtNanos) {
+            this.node = node;
+            this.expireAtNanos = expireAtNanos;
+        }
+    }
+
+    protected final int capacity;
+    protected final Map<K, N> map = new HashMap<>();
+    private final LongSupplier clockSource;
+    private final long originNanos;
+    private final PriorityQueue<ExpiryToken<BaseNode<?, ?>>> expiryQueue =
+            new PriorityQueue<>(Comparator.comparingLong(t -> t.expireAtNanos));
+
+    protected AbstractEvictionPolicy(int capacity, LongSupplier clockSource) {
+        if (capacity <= 0) {
+            throw new IllegalArgumentException("capacity must be > 0");
+        }
+        this.capacity = capacity;
+        this.clockSource = Objects.requireNonNull(clockSource, "clockSource must not be null");
+        this.originNanos = clockSource.getAsLong();
+    }
+
+    protected final long nowNanos() {
+        return Math.max(0L, clockSource.getAsLong() - originNanos);
+    }
+
+    @Override
+    public final Optional<V> get(K key) {
+        Objects.requireNonNull(key, "key must not be null");
+        N node = map.get(key);
+        if (node == null) {
+            return Optional.empty();
+        }
+        long now = nowNanos();
+        if (isExpired(node, now)) {
+            evictNode(node);
+            return Optional.empty();
+        }
+        onAccess(node);
+        return Optional.of(node.value);
+    }
+
+    @Override
+    public final void put(K key, V value) {
+        putInternal(key, value, null);
+    }
+
+    @Override
+    public final void put(K key, V value, Duration ttl) {
+        Objects.requireNonNull(ttl, "ttl must not be null");
+        if (ttl.isZero() || ttl.isNegative()) {
+            throw new IllegalArgumentException("ttl must be > 0");
+        }
+        putInternal(key, value, ttl);
+    }
+
+    private void putInternal(K key, V value, Duration ttl) {
+        Objects.requireNonNull(key, "key must not be null");
+        Objects.requireNonNull(value, "value must not be null");
+
+        long now = nowNanos();
+        boolean hasTtl = ttl != null;
+        long expireAt = hasTtl ? addSaturating(now, ttl.toNanos()) : 0L;
+
+        N existing = map.get(key);
+        if (existing != null) {
+            if (isExpired(existing, now)) {
+                evictNode(existing);
+            } else {
+                existing.value = value;
+                cancelExpiry(existing);
+                if (hasTtl) {
+                    scheduleExpiry(existing, expireAt);
+                } else {
+                    existing.hasTtl = false;
+                }
+                onAccess(existing);
+                return;
+            }
+        }
+
+        if (map.size() >= capacity) {
+            purgeExpiredAt(now);
+        }
+        if (map.size() >= capacity) {
+            N victim = evictVictim();
+            if (victim != null) {
+                cancelExpiry(victim);
+                map.remove(victim.key, victim);
+            }
+        }
+
+        N fresh = newNode(key, value);
+        if (hasTtl) {
+            scheduleExpiry(fresh, expireAt);
+        }
+        map.put(key, fresh);
+        onInsert(fresh);
+    }
+
+    @Override
+    public final boolean remove(K key) {
+        Objects.requireNonNull(key, "key must not be null");
+        N node = map.remove(key);
+        if (node == null) {
+            return false;
+        }
+        cancelExpiry(node);
+        onUnlink(node);
+        return true;
+    }
+
+    @Override
+    public final boolean containsKey(K key) {
+        Objects.requireNonNull(key, "key must not be null");
+        N node = map.get(key);
+        if (node == null) {
+            return false;
+        }
+        if (isExpired(node, nowNanos())) {
+            evictNode(node);
+            return false;
+        }
+        return true;
+    }
+
+    @Override
+    public final int size() {
+        if (!expiryQueue.isEmpty()) {
+            purgeExpiredAt(nowNanos());
+        }
+        return map.size();
+    }
+
+    @Override
+    public final int purgeExpired() {
+        return purgeExpiredAt(nowNanos());
+    }
+
+    private int purgeExpiredAt(long now) {
+        int purged = 0;
+        while (!expiryQueue.isEmpty()) {
+            ExpiryToken<BaseNode<?, ?>> top = expiryQueue.peek();
+            if (top.cancelled) {
+                expiryQueue.poll();
+                continue;
+            }
+            if (now - top.expireAtNanos < 0L) {
+                break;
+            }
+            expiryQueue.poll();
+            @SuppressWarnings("unchecked")
+            N node = (N) top.node;
+            if (node.expiryToken == top) {
+                node.expiryToken = null;
+                map.remove(node.key, node);
+                onUnlink(node);
+                purged++;
+            }
+        }
+        compactExpiryQueueIfNeeded();
+        return purged;
+    }
+
+    private void compactExpiryQueueIfNeeded() {
+        int limit = Math.max(64, capacity * 4);
+        if (expiryQueue.size() <= limit) {
+            return;
+        }
+        PriorityQueue<ExpiryToken<BaseNode<?, ?>>> compacted =
+                new PriorityQueue<>(Comparator.comparingLong(t -> t.expireAtNanos));
+        for (ExpiryToken<BaseNode<?, ?>> token : expiryQueue) {
+            if (!token.cancelled) {
+                compacted.offer(token);
+            }
+        }
+        expiryQueue.clear();
+        expiryQueue.addAll(compacted);
+    }
+
+    private boolean isExpired(N node, long now) {
+        return node.hasTtl && (now - node.expireAtNanos) >= 0L;
+    }
+
+    private void evictNode(N node) {
+        cancelExpiry(node);
+        map.remove(node.key, node);
+        onUnlink(node);
+    }
+
+    private void scheduleExpiry(N node, long expireAt) {
+        node.hasTtl = true;
+        node.expireAtNanos = expireAt;
+        ExpiryToken<BaseNode<?, ?>> token = new ExpiryToken<>(node, expireAt);
+        node.expiryToken = token;
+        expiryQueue.offer(token);
+    }
+
+    private void cancelExpiry(N node) {
+        if (node.expiryToken != null) {
+            node.expiryToken.cancelled = true;
+            node.expiryToken = null;
+        }
+    }
+
+    private static long addSaturating(long now, long delta) {
+        long sum = now + delta;
+        return sum < now ? Long.MAX_VALUE : sum;
+    }
+
+    protected abstract N newNode(K key, V value);
+    protected abstract void onInsert(N node);
+    protected abstract void onAccess(N node);
+    protected abstract void onUnlink(N node);
+    protected abstract N evictVictim();
+}
+
+// Strict O(1) LRU via HashMap + intrusive doubly-linked list with sentinel head/tail.
+final class LruEvictionPolicy<K, V>
+        extends AbstractEvictionPolicy<K, V, LruEvictionPolicy.LruNode<K, V>> {
+
+    static final class LruNode<K, V> extends AbstractEvictionPolicy.BaseNode<K, V> {
+        LruNode<K, V> prev;
+        LruNode<K, V> next;
+
+        LruNode(K key, V value) {
+            super(key, value);
+        }
+    }
+
+    private final LruNode<K, V> head = new LruNode<>(null, null); // MRU sentinel
+    private final LruNode<K, V> tail = new LruNode<>(null, null); // LRU sentinel
 
     LruEvictionPolicy(int capacity) {
-        if (capacity <= 0) throw new IllegalArgumentException("capacity must be > 0");
-        this.capacity = capacity;
+        this(capacity, System::nanoTime);
+    }
+
+    LruEvictionPolicy(int capacity, LongSupplier clockSource) {
+        super(capacity, clockSource);
         head.next = tail;
         tail.prev = head;
     }
 
     @Override
-    public Optional<V> get(K key) {
-        Node<K, V> node = map.get(key);
-        if (node == null) return Optional.empty();
+    protected LruNode<K, V> newNode(K key, V value) {
+        return new LruNode<>(key, value);
+    }
+
+    @Override
+    protected void onInsert(LruNode<K, V> node) {
+        insertAtHead(node);
+    }
+
+    @Override
+    protected void onAccess(LruNode<K, V> node) {
         unlink(node);
         insertAtHead(node);
-        return Optional.of(node.value);
     }
 
     @Override
-    public void put(K key, V value) {
-        Node<K, V> existing = map.get(key);
-        if (existing != null) {
-            existing.value = value;
-            unlink(existing);
-            insertAtHead(existing);
+    protected void onUnlink(LruNode<K, V> node) {
+        unlink(node);
+    }
+
+    @Override
+    protected LruNode<K, V> evictVictim() {
+        LruNode<K, V> victim = tail.prev;
+        if (victim == head) {
+            return null;
+        }
+        unlink(victim);
+        return victim;
+    }
+
+    private void unlink(LruNode<K, V> node) {
+        if (node.prev == null || node.next == null) {
             return;
         }
-        if (map.size() >= capacity) {
-            Node<K, V> victim = tail.prev;
-            if (victim != head) {
-                unlink(victim);
-                map.remove(victim.key);
-            }
-        }
-        Node<K, V> fresh = new Node<>(key, value);
-        insertAtHead(fresh);
-        map.put(key, fresh);
-    }
-
-    @Override
-    public boolean remove(K key) {
-        Node<K, V> node = map.remove(key);
-        if (node == null) return false;
-        unlink(node);
-        return true;
-    }
-
-    @Override
-    public int size() {
-        return map.size();
-    }
-
-    @Override
-    public boolean containsKey(K key) {
-        return map.containsKey(key);
-    }
-
-    private void unlink(Node<K, V> node) {
         node.prev.next = node.next;
         node.next.prev = node.prev;
+        node.prev = null;
+        node.next = null;
     }
 
-    private void insertAtHead(Node<K, V> node) {
+    private void insertAtHead(LruNode<K, V> node) {
         node.next = head.next;
         node.prev = head;
         head.next.prev = node;
@@ -104,156 +341,184 @@ final class LruEvictionPolicy<K, V> implements EvictionPolicy<K, V> {
     }
 }
 
-// O(1) LFU via key->Node map + freq->DoublyLinkedList map + minFreq pointer.
-// Ties at minFreq are broken by LRU (evict tail of minFreq list).
-final class LfuEvictionPolicy<K, V> implements EvictionPolicy<K, V> {
-    private static final class Node<K, V> {
-        final K key;
-        V value;
-        int freq = 1;
-        Node<K, V> prev;
-        Node<K, V> next;
+// Strict O(1) LFU via HashMap + doubly-linked FreqBucket chain.
+// Ties within the minimum-frequency bucket are broken by LRU (bucket tail).
+final class LfuEvictionPolicy<K, V>
+        extends AbstractEvictionPolicy<K, V, LfuEvictionPolicy.LfuNode<K, V>> {
 
-        Node(K key, V value) {
-            this.key = key;
-            this.value = value;
+    static final class LfuNode<K, V> extends AbstractEvictionPolicy.BaseNode<K, V> {
+        FreqBucket<K, V> bucket;
+        LfuNode<K, V> prev;
+        LfuNode<K, V> next;
+
+        LfuNode(K key, V value) {
+            super(key, value);
         }
     }
 
-    private static final class DoublyLinkedList<K, V> {
-        final Node<K, V> head = new Node<>(null, null);
-        final Node<K, V> tail = new Node<>(null, null);
-        int size = 0;
+    static final class FreqBucket<K, V> {
+        final long freq;
+        FreqBucket<K, V> prev;
+        FreqBucket<K, V> next;
+        final LfuNode<K, V> head = new LfuNode<>(null, null); // MRU within bucket
+        final LfuNode<K, V> tail = new LfuNode<>(null, null); // LRU within bucket
 
-        DoublyLinkedList() {
+        FreqBucket(long freq) {
+            this.freq = freq;
             head.next = tail;
             tail.prev = head;
         }
 
-        void addFirst(Node<K, V> node) {
+        boolean isEmpty() {
+            return head.next == tail;
+        }
+
+        void addFirst(LfuNode<K, V> node) {
+            node.bucket = this;
             node.next = head.next;
             node.prev = head;
             head.next.prev = node;
             head.next = node;
-            size++;
         }
 
-        void remove(Node<K, V> node) {
+        void unlink(LfuNode<K, V> node) {
             node.prev.next = node.next;
             node.next.prev = node.prev;
-            size--;
+            node.prev = null;
+            node.next = null;
+            node.bucket = null;
         }
 
-        Node<K, V> removeLast() {
-            if (size == 0) return null;
-            Node<K, V> last = tail.prev;
-            remove(last);
+        LfuNode<K, V> removeLast() {
+            if (isEmpty()) {
+                return null;
+            }
+            LfuNode<K, V> last = tail.prev;
+            unlink(last);
             return last;
         }
     }
 
-    private final int capacity;
-    private int minFreq = 0;
-    private final Map<K, Node<K, V>> keyMap = new HashMap<>();
-    private final Map<Integer, DoublyLinkedList<K, V>> freqMap = new HashMap<>();
+    private final FreqBucket<K, V> headBucket = new FreqBucket<>(0L);
+    private final FreqBucket<K, V> tailBucket = new FreqBucket<>(Long.MAX_VALUE);
 
     LfuEvictionPolicy(int capacity) {
-        if (capacity <= 0) throw new IllegalArgumentException("capacity must be > 0");
-        this.capacity = capacity;
+        this(capacity, System::nanoTime);
+    }
+
+    LfuEvictionPolicy(int capacity, LongSupplier clockSource) {
+        super(capacity, clockSource);
+        headBucket.next = tailBucket;
+        tailBucket.prev = headBucket;
+    }
+
+    long minFrequency() {
+        return headBucket.next == tailBucket ? 0L : headBucket.next.freq;
     }
 
     @Override
-    public Optional<V> get(K key) {
-        Node<K, V> node = keyMap.get(key);
-        if (node == null) return Optional.empty();
-        promote(node);
-        return Optional.of(node.value);
+    protected LfuNode<K, V> newNode(K key, V value) {
+        return new LfuNode<>(key, value);
     }
 
     @Override
-    public void put(K key, V value) {
-        Node<K, V> existing = keyMap.get(key);
-        if (existing != null) {
-            existing.value = value;
-            promote(existing);
+    protected void onInsert(LfuNode<K, V> node) {
+        FreqBucket<K, V> b1 = headBucket.next;
+        if (b1 == tailBucket || b1.freq != 1L) {
+            b1 = insertBucketAfter(headBucket, new FreqBucket<>(1L));
+        }
+        b1.addFirst(node);
+    }
+
+    @Override
+    protected void onAccess(LfuNode<K, V> node) {
+        FreqBucket<K, V> curr = node.bucket;
+        if (curr == null) {
             return;
         }
-        if (keyMap.size() >= capacity) {
-            DoublyLinkedList<K, V> minList = freqMap.get(minFreq);
-            Node<K, V> victim = minList.removeLast();
-            keyMap.remove(victim.key);
-            if (minList.size == 0) {
-                freqMap.remove(minFreq);
-            }
+        if (curr.freq == Long.MAX_VALUE - 1) {
+            curr.unlink(node);
+            curr.addFirst(node);
+            return;
         }
-        Node<K, V> fresh = new Node<>(key, value);
-        keyMap.put(key, fresh);
-        freqMap.computeIfAbsent(1, f -> new DoublyLinkedList<>()).addFirst(fresh);
-        minFreq = 1;
+        long nextFreq = curr.freq + 1L;
+        FreqBucket<K, V> target = curr.next;
+        if (target == tailBucket || target.freq != nextFreq) {
+            target = insertBucketAfter(curr, new FreqBucket<>(nextFreq));
+        }
+        curr.unlink(node);
+        target.addFirst(node);
+        if (curr.isEmpty()) {
+            unlinkBucket(curr);
+        }
     }
 
     @Override
-    public boolean remove(K key) {
-        Node<K, V> node = keyMap.remove(key);
-        if (node == null) return false;
-        DoublyLinkedList<K, V> list = freqMap.get(node.freq);
-        list.remove(node);
-        if (list.size == 0) {
-            freqMap.remove(node.freq);
-            if (node.freq == minFreq) {
-                minFreq = recomputeMinFreq();
-            }
+    protected void onUnlink(LfuNode<K, V> node) {
+        FreqBucket<K, V> curr = node.bucket;
+        if (curr == null) {
+            return;
         }
-        return true;
+        curr.unlink(node);
+        if (curr.isEmpty()) {
+            unlinkBucket(curr);
+        }
     }
 
     @Override
-    public int size() {
-        return keyMap.size();
-    }
-
-    @Override
-    public boolean containsKey(K key) {
-        return keyMap.containsKey(key);
-    }
-
-    private void promote(Node<K, V> node) {
-        int oldFreq = node.freq;
-        DoublyLinkedList<K, V> oldList = freqMap.get(oldFreq);
-        oldList.remove(node);
-        if (oldList.size == 0) {
-            freqMap.remove(oldFreq);
-            if (oldFreq == minFreq) {
-                minFreq = oldFreq + 1;
-            }
+    protected LfuNode<K, V> evictVictim() {
+        FreqBucket<K, V> min = headBucket.next;
+        if (min == tailBucket) {
+            return null;
         }
-        node.freq = oldFreq + 1;
-        freqMap.computeIfAbsent(node.freq, f -> new DoublyLinkedList<>()).addFirst(node);
+        LfuNode<K, V> victim = min.removeLast();
+        if (min.isEmpty()) {
+            unlinkBucket(min);
+        }
+        return victim;
     }
 
-    private int recomputeMinFreq() {
-        int min = Integer.MAX_VALUE;
-        for (int f : freqMap.keySet()) {
-            if (f < min) min = f;
-        }
-        return min == Integer.MAX_VALUE ? 0 : min;
+    private FreqBucket<K, V> insertBucketAfter(FreqBucket<K, V> anchor, FreqBucket<K, V> fresh) {
+        fresh.next = anchor.next;
+        fresh.prev = anchor;
+        anchor.next.prev = fresh;
+        anchor.next = fresh;
+        return fresh;
+    }
+
+    private void unlinkBucket(FreqBucket<K, V> bucket) {
+        bucket.prev.next = bucket.next;
+        bucket.next.prev = bucket.prev;
+        bucket.prev = null;
+        bucket.next = null;
     }
 }
 
-// Thread-safe Cache facade. Note: why ReentrantLock (NOT ReadWriteLock)?
-// In LRU/LFU, even get() MUTATES the linked list / frequency bucket, so a
-// read lock would be unsound! Sharded striping (StripedCache) scales reads
-// across shards cleanly while keeping each shard O(1) and race-free.
+final class CacheFactory {
+    private CacheFactory() {}
+
+    static <K, V> EvictionPolicy<K, V> createPolicy(
+            EvictionPolicyType type, int capacity, LongSupplier clockSource) {
+        Objects.requireNonNull(type, "policy type must not be null");
+        return switch (type) {
+            case LRU -> new LruEvictionPolicy<>(capacity, clockSource);
+            case LFU -> new LfuEvictionPolicy<>(capacity, clockSource);
+        };
+    }
+}
+
+// Thread-safe Cache facade using an exclusive ReentrantLock.
+// ReadWriteLock is unsound here because get() mutates DLL / FreqBucket links.
 final class ThreadSafeCache<K, V> {
     private final EvictionPolicy<K, V> policy;
     private final ReentrantLock lock = new ReentrantLock();
 
     ThreadSafeCache(EvictionPolicy<K, V> policy) {
-        this.policy = Objects.requireNonNull(policy);
+        this.policy = Objects.requireNonNull(policy, "policy must not be null");
     }
 
     Optional<V> get(K key) {
-        Objects.requireNonNull(key);
+        Objects.requireNonNull(key, "key must not be null");
         lock.lock();
         try {
             return policy.get(key);
@@ -263,8 +528,8 @@ final class ThreadSafeCache<K, V> {
     }
 
     void put(K key, V value) {
-        Objects.requireNonNull(key);
-        Objects.requireNonNull(value);
+        Objects.requireNonNull(key, "key must not be null");
+        Objects.requireNonNull(value, "value must not be null");
         lock.lock();
         try {
             policy.put(key, value);
@@ -273,11 +538,36 @@ final class ThreadSafeCache<K, V> {
         }
     }
 
+    void put(K key, V value, Duration ttl) {
+        Objects.requireNonNull(key, "key must not be null");
+        Objects.requireNonNull(value, "value must not be null");
+        Objects.requireNonNull(ttl, "ttl must not be null");
+        if (ttl.isZero() || ttl.isNegative()) {
+            throw new IllegalArgumentException("ttl must be > 0");
+        }
+        lock.lock();
+        try {
+            policy.put(key, value, ttl);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     boolean remove(K key) {
-        Objects.requireNonNull(key);
+        Objects.requireNonNull(key, "key must not be null");
         lock.lock();
         try {
             return policy.remove(key);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    boolean containsKey(K key) {
+        Objects.requireNonNull(key, "key must not be null");
+        lock.lock();
+        try {
+            return policy.containsKey(key);
         } finally {
             lock.unlock();
         }
@@ -292,47 +582,74 @@ final class ThreadSafeCache<K, V> {
         }
     }
 
-    boolean containsKey(K key) {
+    int purgeExpired() {
         lock.lock();
         try {
-            return policy.containsKey(key);
+            return policy.purgeExpired();
         } finally {
             lock.unlock();
         }
     }
 }
 
-// Striped/sharded cache partitioning key space across N independent shards
-// to reduce lock contention while preserving strict per-shard O(1) LRU/LFU.
+// Lock-striped cache partitioning key space across N independent ThreadSafeCache shards.
 final class StripedCache<K, V> {
     private final ThreadSafeCache<K, V>[] shards;
 
+    StripedCache(int shardCount, int perShardCapacity, EvictionPolicyType policyType) {
+        this(shardCount, perShardCapacity, policyType, System::nanoTime);
+    }
+
     @SuppressWarnings("unchecked")
-    StripedCache(int shardCount, int perShardCapacity, boolean useLfu) {
-        if (shardCount <= 0) throw new IllegalArgumentException("shardCount must be > 0");
+    StripedCache(
+            int shardCount,
+            int perShardCapacity,
+            EvictionPolicyType policyType,
+            LongSupplier clockSource) {
+        if (shardCount <= 0) {
+            throw new IllegalArgumentException("shardCount must be > 0");
+        }
+        if (perShardCapacity <= 0) {
+            throw new IllegalArgumentException("perShardCapacity must be > 0");
+        }
+        Objects.requireNonNull(policyType, "policyType must not be null");
+        Objects.requireNonNull(clockSource, "clockSource must not be null");
+
         this.shards = new ThreadSafeCache[shardCount];
         for (int i = 0; i < shardCount; i++) {
-            EvictionPolicy<K, V> policy = useLfu
-                    ? new LfuEvictionPolicy<>(perShardCapacity)
-                    : new LruEvictionPolicy<>(perShardCapacity);
-            shards[i] = new ThreadSafeCache<>(policy);
+            this.shards[i] = new ThreadSafeCache<>(
+                    CacheFactory.createPolicy(policyType, perShardCapacity, clockSource));
         }
     }
 
     private ThreadSafeCache<K, V> shardFor(K key) {
+        Objects.requireNonNull(key, "key must not be null");
         int h = key.hashCode();
-        h ^= (h >>> 16); // Bit-mixing prevents low-entropy/sequential key clustering
+        h ^= (h >>> 16);
         int idx = (h & 0x7fffffff) % shards.length;
         return shards[idx];
     }
 
     Optional<V> get(K key) { return shardFor(key).get(key); }
     void put(K key, V value) { shardFor(key).put(key, value); }
+    void put(K key, V value, Duration ttl) { shardFor(key).put(key, value, ttl); }
     boolean remove(K key) { return shardFor(key).remove(key); }
+    boolean containsKey(K key) { return shardFor(key).containsKey(key); }
+    int shardCount() { return shards.length; }
 
     int totalSize() {
         int sum = 0;
-        for (ThreadSafeCache<K, V> s : shards) sum += s.size();
+        for (ThreadSafeCache<K, V> shard : shards) {
+            sum += shard.size();
+        }
         return sum;
+    }
+
+    int purgeExpired() {
+        int purged = 0;
+        for (ThreadSafeCache<K, V> shard : shards) {
+            purged += shard.purgeExpired();
+        }
+        return purged;
     }
 }

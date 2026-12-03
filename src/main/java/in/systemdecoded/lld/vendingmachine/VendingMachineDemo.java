@@ -1,30 +1,41 @@
 package in.systemdecoded.lld.vendingmachine;
 
 import java.util.*;
-import java.util.concurrent.*;
 import java.util.concurrent.locks.ReentrantLock;
 
 enum CoinType {
     DOLLAR(100), QUARTER(25), DIME(10), NICKEL(5), PENNY(1);
+
     final int value;
-    CoinType(int value) { this.value = value; }
+
+    CoinType(int value) {
+        this.value = value;
+    }
 }
 
 record Product(String id, String name, int priceCents) {
     Product {
         Objects.requireNonNull(id, "id");
         Objects.requireNonNull(name, "name");
-        if (priceCents <= 0) throw new IllegalArgumentException("priceCents must be > 0");
+        if (priceCents <= 0) {
+            throw new IllegalArgumentException("priceCents must be > 0");
+        }
     }
 }
 
-record DispenseResult(Product product, Map<CoinType, Integer> changeCoins) {}
+record DispenseResult(Product product, Map<CoinType, Integer> changeCoins) {
+    DispenseResult {
+        Objects.requireNonNull(product, "product");
+        changeCoins = Map.copyOf(Objects.requireNonNull(changeCoins, "changeCoins"));
+    }
+}
 
 final class DispenseFailedException extends RuntimeException {
     final Map<CoinType, Integer> refundedCoins;
+
     DispenseFailedException(String message, Map<CoinType, Integer> refundedCoins) {
         super(message);
-        this.refundedCoins = Map.copyOf(refundedCoins);
+        this.refundedCoins = Map.copyOf(Objects.requireNonNull(refundedCoins, "refundedCoins"));
     }
 }
 
@@ -34,10 +45,19 @@ final class Slot {
     private int quantity;
 
     Slot(String code, Product product, int quantity) {
-        this.code = Objects.requireNonNull(code, "code");
+        this.code = validateCode(code);
         this.product = Objects.requireNonNull(product, "product");
-        if (quantity < 0) throw new IllegalArgumentException("quantity must be >= 0");
+        if (quantity < 0) {
+            throw new IllegalArgumentException("quantity must be >= 0");
+        }
         this.quantity = quantity;
+    }
+
+    static String validateCode(String code) {
+        if (code == null || code.isBlank()) {
+            throw new IllegalArgumentException("Slot code must not be null or blank");
+        }
+        return code;
     }
 
     String code() { return code; }
@@ -46,13 +66,17 @@ final class Slot {
     int quantity() { return quantity; }
 
     Product dispense() {
-        if (quantity <= 0) throw new IllegalStateException("Slot " + code + " is sold out");
+        if (quantity <= 0) {
+            throw new IllegalStateException("Slot " + code + " is sold out");
+        }
         quantity--;
         return product;
     }
 
     void restock(int amount) {
-        if (amount <= 0) throw new IllegalArgumentException("restock amount must be > 0");
+        if (amount <= 0) {
+            throw new IllegalArgumentException("restock amount must be > 0");
+        }
         quantity = Math.addExact(quantity, amount);
     }
 }
@@ -61,17 +85,22 @@ final class Inventory {
     private final Map<String, Slot> slots = new HashMap<>();
 
     Inventory(List<Slot> slotList) {
+        Objects.requireNonNull(slotList, "slotList");
         for (Slot s : slotList) {
+            Objects.requireNonNull(s, "slot");
             if (slots.putIfAbsent(s.code(), s) != null) {
                 throw new IllegalArgumentException("Duplicate slot code: " + s.code());
             }
         }
     }
 
-    Slot getSlot(String code) { return slots.get(code); }
+    Slot getSlot(String code) {
+        Slot.validateCode(code);
+        return slots.get(code);
+    }
 }
 
-// Separates machine vault from customer escrow; solves finite-coin change exactly (no greedy trap)
+// Separates machine vault from customer escrow; solves finite-coin change exactly.
 final class CashBox {
     private static final CoinType[] DESC_COINS = CoinType.values(); // Largest -> smallest
     private final EnumMap<CoinType, Integer> vault = new EnumMap<>(CoinType.class);
@@ -79,9 +108,12 @@ final class CashBox {
     private int escrowBalanceCents = 0;
 
     CashBox(Map<CoinType, Integer> initialVault) {
+        Objects.requireNonNull(initialVault, "initialVault");
         for (CoinType c : DESC_COINS) {
             int count = initialVault.getOrDefault(c, 0);
-            if (count < 0) throw new IllegalArgumentException("Negative coin count for " + c);
+            if (count < 0) {
+                throw new IllegalArgumentException("Negative coin count for " + c);
+            }
             vault.put(c, count);
         }
     }
@@ -92,7 +124,13 @@ final class CashBox {
         escrowBalanceCents = Math.addExact(escrowBalanceCents, coin.value);
     }
 
-    int escrowBalanceCents() { return escrowBalanceCents; }
+    int escrowBalanceCents() {
+        return escrowBalanceCents;
+    }
+
+    Map<CoinType, Integer> vaultSnapshot() {
+        return Map.copyOf(vault);
+    }
 
     Map<CoinType, Integer> refundEscrow() {
         Map<CoinType, Integer> refund = Map.copyOf(escrow);
@@ -101,17 +139,30 @@ final class CashBox {
         return refund;
     }
 
-    // Two-phase: plans exact change over (vault + escrow) WITHOUT mutating either
+    // Two-phase: plans exact change over (vault + escrow) WITHOUT mutating either.
     Map<CoinType, Integer> planChange(int changeCents) {
-        if (changeCents < 0) throw new IllegalArgumentException("Negative change: " + changeCents);
-        if (changeCents == 0) return Map.of();
+        if (changeCents < 0) {
+            throw new IllegalArgumentException("Negative change: " + changeCents);
+        }
+        if (changeCents == 0) {
+            return Map.of();
+        }
 
         int[] avail = new int[DESC_COINS.length];
         int[] suffixMax = new int[DESC_COINS.length + 1];
+        int availableGcd = 0;
+
         for (int i = DESC_COINS.length - 1; i >= 0; i--) {
             CoinType c = DESC_COINS[i];
             avail[i] = vault.getOrDefault(c, 0) + escrow.getOrDefault(c, 0);
-            suffixMax[i] = suffixMax[i + 1] + avail[i] * c.value;
+            if (avail[i] > 0) {
+                availableGcd = gcd(availableGcd, c.value);
+            }
+            suffixMax[i] = Math.addExact(suffixMax[i + 1], Math.multiplyExact(avail[i], c.value));
+        }
+
+        if (changeCents > suffixMax[0] || availableGcd == 0 || changeCents % availableGcd != 0) {
+            throw new IllegalStateException("Exact change unavailable for " + changeCents + " cents");
         }
 
         EnumMap<CoinType, Integer> plan = new EnumMap<>(CoinType.class);
@@ -122,14 +173,21 @@ final class CashBox {
     }
 
     private boolean solveChange(int idx, int rem, int[] avail, int[] suffixMax, Map<CoinType, Integer> plan) {
-        if (rem == 0) return true;
-        if (idx == DESC_COINS.length || rem > suffixMax[idx]) return false;
+        if (rem == 0) {
+            return true;
+        }
+        if (idx == DESC_COINS.length || rem > suffixMax[idx]) {
+            return false;
+        }
 
         CoinType coin = DESC_COINS[idx];
         int maxTake = Math.min(avail[idx], rem / coin.value);
         for (int take = maxTake; take >= 0; take--) {
-            if (take > 0) plan.put(coin, take);
-            else plan.remove(coin);
+            if (take > 0) {
+                plan.put(coin, take);
+            } else {
+                plan.remove(coin);
+            }
 
             if (solveChange(idx + 1, rem - take * coin.value, avail, suffixMax, plan)) {
                 return true;
@@ -139,8 +197,31 @@ final class CashBox {
         return false;
     }
 
-    // Commits escrow into vault and deducts planned change atomically after product dispense succeeds
+    private static int gcd(int a, int b) {
+        while (b != 0) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+
+    // Commits escrow into vault and deducts planned change atomically after product dispense succeeds.
     void commitSale(Map<CoinType, Integer> changeToDispense) {
+        Objects.requireNonNull(changeToDispense, "changeToDispense");
+
+        // Validate against combined pool before mutating vault/escrow.
+        for (Map.Entry<CoinType, Integer> entry : changeToDispense.entrySet()) {
+            int count = entry.getValue();
+            if (count < 0) {
+                throw new IllegalArgumentException("Negative change count for " + entry.getKey());
+            }
+            int combined = vault.getOrDefault(entry.getKey(), 0) + escrow.getOrDefault(entry.getKey(), 0);
+            if (count > combined) {
+                throw new IllegalStateException("Insufficient vault/escrow coins for " + entry.getKey());
+            }
+        }
+
         escrow.forEach((coin, count) -> vault.merge(coin, count, Integer::sum));
         escrow.clear();
         escrowBalanceCents = 0;
@@ -187,7 +268,10 @@ final class HasMoneyState implements VendingMachineState {
     @Override
     public DispenseResult selectProduct(VendingMachine machine, String code) {
         Slot slot = machine.inventory().getSlot(code);
-        if (slot == null || !slot.isAvailable()) {
+        if (slot == null) {
+            throw new IllegalArgumentException("Unknown slot: " + code);
+        }
+        if (!slot.isAvailable()) {
             throw new IllegalStateException("Slot " + code + " is sold out");
         }
         int balance = machine.cashBox().escrowBalanceCents();
@@ -232,9 +316,15 @@ final class DispensingState implements VendingMachineState {
     @Override
     public DispenseResult dispense(VendingMachine machine, String code) {
         Slot slot = machine.inventory().getSlot(code);
+        if (slot == null) {
+            machine.cashBox().refundEscrow();
+            machine.transitionTo(VendingMachine.IDLE_STATE);
+            throw new IllegalArgumentException("Unknown slot: " + code);
+        }
+
         int changeOwed = machine.cashBox().escrowBalanceCents() - slot.priceCents();
 
-        // Phase 1: Verify exact change BEFORE consuming stock
+        // Phase 1: Verify exact change BEFORE consuming stock.
         Map<CoinType, Integer> changePlan;
         try {
             changePlan = machine.cashBox().planChange(changeOwed);
@@ -244,7 +334,7 @@ final class DispensingState implements VendingMachineState {
             throw new DispenseFailedException("Exact change unavailable", refund);
         }
 
-        // Phase 2: Dispense physical stock; rollback escrow untouched on hardware/inventory failure
+        // Phase 2: Dispense physical stock; rollback escrow untouched on hardware/inventory failure.
         Product product;
         try {
             product = slot.dispense();
@@ -254,7 +344,7 @@ final class DispensingState implements VendingMachineState {
             throw new DispenseFailedException("Dispense failed: " + ex.getMessage(), refund);
         }
 
-        // Phase 3: Commit escrow to vault and release change
+        // Phase 3: Commit escrow to vault and release change.
         machine.cashBox().commitSale(changePlan);
         machine.transitionTo(VendingMachine.IDLE_STATE);
         return new DispenseResult(product, changePlan);
@@ -278,24 +368,38 @@ final class VendingMachine {
 
     public void insertCoin(CoinType coin) {
         lock.lock();
-        try { currentState.insertCoin(this, coin); } finally { lock.unlock(); }
+        try {
+            currentState.insertCoin(this, coin);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public DispenseResult selectProduct(String code) {
         lock.lock();
-        try { return currentState.selectProduct(this, code); } finally { lock.unlock(); }
+        try {
+            return currentState.selectProduct(this, code);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public Map<CoinType, Integer> cancel() {
         lock.lock();
-        try { return currentState.cancel(this); } finally { lock.unlock(); }
+        try {
+            return currentState.cancel(this);
+        } finally {
+            lock.unlock();
+        }
     }
 
     public void restock(String code, int amount) {
         lock.lock();
         try {
             Slot slot = inventory.getSlot(code);
-            if (slot == null) throw new IllegalArgumentException("Unknown slot: " + code);
+            if (slot == null) {
+                throw new IllegalArgumentException("Unknown slot: " + code);
+            }
             slot.restock(amount);
         } finally {
             lock.unlock();
@@ -304,10 +408,14 @@ final class VendingMachine {
 
     public int getBalanceCents() {
         lock.lock();
-        try { return cashBox.escrowBalanceCents(); } finally { lock.unlock(); }
+        try {
+            return cashBox.escrowBalanceCents();
+        } finally {
+            lock.unlock();
+        }
     }
 
-    // Package-private hooks for stateless state singletons only (never public)
+    // Package-private hooks for stateless state singletons only (never public).
     Inventory inventory() { return inventory; }
     CashBox cashBox() { return cashBox; }
     VendingMachineState currentState() { return currentState; }

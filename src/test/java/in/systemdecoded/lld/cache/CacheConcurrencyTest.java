@@ -31,7 +31,7 @@ class CacheConcurrencyTest {
         assertTrue(lfu.get("y").isEmpty());
         assertEquals(Optional.of(10), lfu.get("x"));
 
-        StripedCache<Integer, String> striped = new StripedCache<>(16, 8, false);
+        StripedCache<Integer, String> striped = new StripedCache<>(16, 8, EvictionPolicyType.LRU);
         int threads = 64;
         CountDownLatch start = new CountDownLatch(1);
         CountDownLatch done = new CountDownLatch(threads);

@@ -18,12 +18,7 @@ class StockBrokerageConcurrencyTest {
         Account buyer = exchange.createAccount("buyer-1", 10_000_000L);
         Account seller = exchange.createAccount("seller-1", 0L);
 
-        seller.getLock().lock();
-        try {
-            seller.addShares("INFY", 100L);
-        } finally {
-            seller.getLock().unlock();
-        }
+        seller.depositShares("INFY", 100L, 1500_00L);
 
         int threads = 64;
         CountDownLatch start = new CountDownLatch(1);
@@ -31,13 +26,14 @@ class StockBrokerageConcurrencyTest {
 
         try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
             for (int i = 0; i < threads; i++) {
+                final int idx = i;
                 final boolean isBuy = (i % 2 == 0);
                 pool.submit(() -> {
                     try {
                         start.await();
                         Order order = isBuy
-                                ? Order.limit("INFY", OrderSide.BUY, 1500_00L, 1L, "buyer-1")
-                                : Order.limit("INFY", OrderSide.SELL, 1500_00L, 1L, "seller-1");
+                                ? Order.limit("B-" + idx, "INFY", OrderSide.BUY, 1500_00L, 1L, "buyer-1")
+                                : Order.limit("S-" + idx, "INFY", OrderSide.SELL, 1500_00L, 1L, "seller-1");
                         new PlaceOrderCommand(exchange, order).execute();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();

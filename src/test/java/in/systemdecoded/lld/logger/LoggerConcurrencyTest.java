@@ -2,7 +2,11 @@ package in.systemdecoded.lld.logger;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -15,15 +19,19 @@ class LoggerConcurrencyTest {
 
     @Test
     void asyncLogManagerHandles64ConcurrentProducersAndDuplicateSuppression() throws InterruptedException {
-        InMemoryFileAppender sink = new InMemoryFileAppender();
-        AsyncAppenderWrapper wrapper =
-                new AsyncAppenderWrapper("test-file", sink, LogLevel.DEBUG, 2048, 20_000);
-        DuplicateSuppressionProcessor dup = new DuplicateSuppressionProcessor(5_000);
+        List<String> written = Collections.synchronizedList(new ArrayList<>());
+        LogAppender sink = new LogAppender() {
+            @Override public String name() { return "mem"; }
+            @Override public void writeBatch(List<LogEvent> events) {
+                for (LogEvent e : events) written.add(e.rawMessage());
+            }
+        };
+        DuplicateSuppressionProcessor dup = new DuplicateSuppressionProcessor(Duration.ofSeconds(5), 5_000);
+        SinkWorker worker = new SinkWorker(
+                sink, LogLevel.INFO, 4096, 4096, 64, BackpressurePolicy.BLOCK);
+        LoggerConfig cfg = new LoggerConfig(LogLevel.INFO, Map.of(), List.of(worker));
 
-        LogManager mgr = LogManager.forTesting(
-                List.of(new ThreadContextProcessor(), dup, new FormatterProcessor()),
-                List.of(wrapper)
-        );
+        LogManager mgr = new LogManager(cfg, List.of(dup));
         Logger logger = mgr.getLogger("concurrency-suite");
 
         int threads = 64;
@@ -40,7 +48,7 @@ class LoggerConcurrencyTest {
                         for (int i = 0; i < perThread; i++) {
                             logger.info("event-" + tid + "-" + i);
                         }
-                        logger.error("duplicate-burst");
+                        logger.warn("duplicate-burst");
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     } finally {
@@ -52,10 +60,8 @@ class LoggerConcurrencyTest {
             assertTrue(done.await(10, TimeUnit.SECONDS));
         }
 
-        mgr.shutdownAll();
-        // 64 * 50 unique INFO logs + 1 non-suppressed ERROR log (63 duplicates suppressed)
-        assertEquals(64 * 50 + 1, wrapper.getDelivered());
-        assertEquals(63, dup.getSuppressedCount());
-        assertEquals(0, wrapper.getDropped());
+        assertTrue(mgr.shutdown(Duration.ofSeconds(5)));
+        assertEquals(64 * 50 + 1, written.size());
+        assertEquals(63L, dup.suppressedCount());
     }
 }

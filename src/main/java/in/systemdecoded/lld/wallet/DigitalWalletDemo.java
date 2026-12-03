@@ -17,6 +17,23 @@ record LedgerEntry(
         String counterpartyWalletId,
         String compensatingForTxId,
         long timestampMillis) {
+    LedgerEntry {
+        if (transactionId == null || transactionId.isBlank()) {
+            throw new IllegalArgumentException("transactionId must be non-blank");
+        }
+        Objects.requireNonNull(type, "type must not be null");
+        if (amountCents <= 0) {
+            throw new IllegalArgumentException("amountCents must be positive: " + amountCents);
+        }
+        Objects.requireNonNull(currency, "currency must not be null");
+        if (counterpartyWalletId == null || counterpartyWalletId.isBlank()) {
+            throw new IllegalArgumentException("counterpartyWalletId must be non-blank");
+        }
+        if (compensatingForTxId != null && compensatingForTxId.isBlank()) {
+            throw new IllegalArgumentException("compensatingForTxId must not be blank when provided");
+        }
+    }
+
     static LedgerEntry debit(String txId, long amountCents, Currency currency,
                              String counterpartyId, String compensatingForTxId) {
         return new LedgerEntry(txId, EntryType.DEBIT, amountCents, currency,
@@ -32,11 +49,19 @@ record LedgerEntry(
 
 record TransferLeg(String fromWalletId, String toWalletId, long amountCents, Currency currency) {
     TransferLeg {
-        if (amountCents <= 0) throw new IllegalArgumentException("Leg amount must be positive: " + amountCents);
+        if (fromWalletId == null || fromWalletId.isBlank()) {
+            throw new IllegalArgumentException("fromWalletId must be non-blank");
+        }
+        if (toWalletId == null || toWalletId.isBlank()) {
+            throw new IllegalArgumentException("toWalletId must be non-blank");
+        }
+        if (amountCents <= 0) {
+            throw new IllegalArgumentException("Leg amount must be positive: " + amountCents);
+        }
         if (fromWalletId.equals(toWalletId)) {
             throw new IllegalArgumentException("Self-transfer not permitted: " + fromWalletId);
         }
-        Objects.requireNonNull(currency);
+        Objects.requireNonNull(currency, "currency must not be null");
     }
 }
 
@@ -52,17 +77,22 @@ final class Wallet {
     final String id;
     final Currency currency;
     final boolean allowNegative; // true ONLY for external clearing/contra accounts
+    final long initialBalanceCents;
     private final ReentrantLock lock = new ReentrantLock();
     private volatile long balanceCents;
     // Append-only concurrent deque avoids copying O(N) history while holding transfer lock
     private final ConcurrentLinkedDeque<LedgerEntry> entries = new ConcurrentLinkedDeque<>();
 
     Wallet(String id, Currency currency, long initialBalanceCents, boolean allowNegative) {
+        if (id == null || id.isBlank()) {
+            throw new IllegalArgumentException("Wallet id must be non-blank");
+        }
         if (!allowNegative && initialBalanceCents < 0) {
             throw new IllegalArgumentException("Initial balance cannot be negative");
         }
-        this.id = Objects.requireNonNull(id);
-        this.currency = Objects.requireNonNull(currency);
+        this.id = id;
+        this.currency = Objects.requireNonNull(currency, "currency must not be null");
+        this.initialBalanceCents = initialBalanceCents;
         this.balanceCents = initialBalanceCents;
         this.allowNegative = allowNegative;
     }
@@ -77,6 +107,10 @@ final class Wallet {
         if (!lock.isHeldByCurrentThread()) {
             throw new IllegalStateException("Mutation without holding lock on wallet " + id);
         }
+        if (deltaCents == 0) {
+            throw new IllegalArgumentException("Delta must be non-zero");
+        }
+        Objects.requireNonNull(entry, "entry must not be null");
         long next = Math.addExact(balanceCents, deltaCents);
         if (!allowNegative && next < 0) {
             throw new IllegalStateException("Overdraft on wallet " + id);
@@ -85,14 +119,24 @@ final class Wallet {
         entries.addLast(entry);
     }
 
-    // Non-blocking paginated read — never stalls concurrent transfers
+    // Non-blocking paginated read (most recent first) — never stalls concurrent transfers
     public List<LedgerEntry> getRecentStatement(int limit) {
+        if (limit < 0) {
+            throw new IllegalArgumentException("Statement limit must be non-negative: " + limit);
+        }
+        if (limit == 0) {
+            return List.of();
+        }
         List<LedgerEntry> result = new ArrayList<>(Math.min(limit, 100));
         Iterator<LedgerEntry> it = entries.descendingIterator();
         while (it.hasNext() && result.size() < limit) {
             result.add(it.next());
         }
         return Collections.unmodifiableList(result);
+    }
+
+    public List<LedgerEntry> getAllEntriesSnapshot() {
+        return List.copyOf(entries);
     }
 }
 
@@ -113,13 +157,23 @@ final class IdempotencyStore {
     private final LongSupplier monoClockNanos;
 
     public IdempotencyStore(Duration inProgressLease, Duration completedTtl, LongSupplier monoClockNanos) {
+        Objects.requireNonNull(inProgressLease, "inProgressLease must not be null");
+        Objects.requireNonNull(completedTtl, "completedTtl must not be null");
+        if (inProgressLease.isNegative() || inProgressLease.isZero()) {
+            throw new IllegalArgumentException("inProgressLease must be positive");
+        }
+        if (completedTtl.isNegative() || completedTtl.isZero()) {
+            throw new IllegalArgumentException("completedTtl must be positive");
+        }
         this.inProgressLeaseNanos = inProgressLease.toNanos();
         this.completedTtlNanos = completedTtl.toNanos();
-        this.monoClockNanos = Objects.requireNonNull(monoClockNanos);
+        this.monoClockNanos = Objects.requireNonNull(monoClockNanos, "monoClockNanos must not be null");
     }
 
     // Returns empty if caller now owns the key; returns existing Record if duplicate/in-flight
     public Optional<Record> reserve(String key, String fingerprint) {
+        requireNonBlank(key, "idempotencyKey");
+        requireNonBlank(fingerprint, "fingerprint");
         long now = monoClockNanos.getAsLong();
         Record[] existingHolder = new Record[1];
 
@@ -137,11 +191,21 @@ final class IdempotencyStore {
     }
 
     public void complete(String key, String fingerprint, TransferResult result) {
+        requireNonBlank(key, "idempotencyKey");
+        requireNonBlank(fingerprint, "fingerprint");
+        Objects.requireNonNull(result, "result must not be null");
         long now = monoClockNanos.getAsLong();
-        store.put(key, new Record(Status.COMPLETED, fingerprint, result, now + completedTtlNanos));
+        store.compute(key, (k, curr) -> {
+            if (curr != null && !curr.isExpired(now) && !curr.fingerprint().equals(fingerprint)) {
+                throw new IllegalStateException("Cannot complete key owned by a different fingerprint");
+            }
+            return new Record(Status.COMPLETED, fingerprint, result, now + completedTtlNanos);
+        });
     }
 
     public void releaseOnTransientError(String key, String fingerprint) {
+        requireNonBlank(key, "idempotencyKey");
+        requireNonBlank(fingerprint, "fingerprint");
         store.computeIfPresent(key, (k, curr) ->
                 (curr.status() == Status.IN_PROGRESS && curr.fingerprint().equals(fingerprint))
                         ? null : curr);
@@ -157,6 +221,12 @@ final class IdempotencyStore {
         }
         return removed;
     }
+
+    private static void requireNonBlank(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must be non-blank");
+        }
+    }
 }
 
 class PaymentDeclinedException extends RuntimeException {
@@ -166,9 +236,22 @@ class PaymentDeclinedException extends RuntimeException {
 abstract class PaymentMethod {
     final String loadMoney(WalletService service, String targetWalletId,
                            long amountCents, Currency currency, String idempotencyKey) {
+        Objects.requireNonNull(service, "service must not be null");
+        Objects.requireNonNull(currency, "currency must not be null");
+        if (targetWalletId == null || targetWalletId.isBlank()) {
+            throw new IllegalArgumentException("targetWalletId must be non-blank");
+        }
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("idempotencyKey must be non-blank");
+        }
         validateAmount(amountCents);
+        Wallet target = service.getWallet(targetWalletId);
+        if (!target.currency.equals(currency)) {
+            throw new IllegalArgumentException("Currency mismatch for wallet " + targetWalletId);
+        }
+
         String externalRef = authorizeWithProvider(amountCents);
-        if (externalRef == null) {
+        if (externalRef == null || externalRef.isBlank()) {
             throw new PaymentDeclinedException("Authorization declined by " + providerName());
         }
         String contraId = "EXTERNAL:" + providerName() + ":" + currency.getCurrencyCode();
@@ -216,11 +299,11 @@ class NetbankingPaymentMethod extends PaymentMethod {
 final class WalletService {
     private final ConcurrentHashMap<String, Wallet> wallets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, List<TransferLeg>> committedTxLegs = new ConcurrentHashMap<>();
-    private final Set<String> reversedTxIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, TransferResult> reversalResults = new ConcurrentHashMap<>();
     private final IdempotencyStore idempotencyStore;
 
     public WalletService(IdempotencyStore idempotencyStore) {
-        this.idempotencyStore = Objects.requireNonNull(idempotencyStore);
+        this.idempotencyStore = Objects.requireNonNull(idempotencyStore, "idempotencyStore must not be null");
     }
 
     public Wallet createWallet(String id, Currency currency, long initialBalanceCents) {
@@ -232,10 +315,17 @@ final class WalletService {
     }
 
     Wallet getOrCreateContraWallet(String id, Currency currency) {
+        if (id == null || id.isBlank()) {
+            throw new IllegalArgumentException("Contra wallet id must be non-blank");
+        }
+        Objects.requireNonNull(currency, "currency must not be null");
         return wallets.computeIfAbsent(id, k -> new Wallet(k, currency, 0L, true));
     }
 
     public Wallet getWallet(String id) {
+        if (id == null || id.isBlank()) {
+            throw new IllegalArgumentException("Wallet id must be non-blank");
+        }
         Wallet w = wallets.get(id);
         if (w == null) throw new IllegalArgumentException("Unknown wallet: " + id);
         return w;
@@ -249,7 +339,14 @@ final class WalletService {
     }
 
     public TransferResult executeBatchTransfer(List<TransferLeg> legs, String idempotencyKey) {
+        Objects.requireNonNull(legs, "legs must not be null");
         if (legs.isEmpty()) throw new IllegalArgumentException("Batch must contain at least one leg");
+        for (TransferLeg leg : legs) {
+            Objects.requireNonNull(leg, "Batch leg must not be null");
+        }
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("idempotencyKey must be non-blank");
+        }
         String fingerprint = fingerprintLegs(legs);
 
         Optional<IdempotencyStore.Record> existing = idempotencyStore.reserve(idempotencyKey, fingerprint);
@@ -311,29 +408,38 @@ final class WalletService {
     }
 
     public TransferResult reverseTransaction(String originalTxId, String reason) {
+        if (originalTxId == null || originalTxId.isBlank()) {
+            throw new IllegalArgumentException("originalTxId must be non-blank");
+        }
+        if (reason == null || reason.isBlank()) {
+            throw new IllegalArgumentException("Reversal reason must be non-blank");
+        }
         List<TransferLeg> originalLegs = committedTxLegs.get(originalTxId);
         if (originalLegs == null) {
             throw new IllegalArgumentException("Unknown transaction: " + originalTxId);
-        }
-        if (!reversedTxIds.add(originalTxId)) {
-            return TransferResult.failure("Transaction already reversed: " + originalTxId);
         }
 
         List<Wallet> lockedWallets = resolveSortedDistinctWallets(originalLegs);
         for (Wallet w : lockedWallets) w.lock();
         try {
+            TransferResult alreadyReversed = reversalResults.get(originalTxId);
+            if (alreadyReversed != null) {
+                return alreadyReversed;
+            }
+
             Map<String, Long> projected = new HashMap<>(lockedWallets.size() * 2);
             for (Wallet w : lockedWallets) projected.put(w.id, w.getBalanceCents());
 
             for (TransferLeg leg : originalLegs) {
-                long recipientProj = projected.get(leg.toWalletId());
-                if (recipientProj < leg.amountCents()) {
-                    reversedTxIds.remove(originalTxId);
+                Wallet origTo = wallets.get(leg.toWalletId());
+                long recipientProj = projected.get(origTo.id);
+                if (!origTo.allowNegative && recipientProj < leg.amountCents()) {
                     return TransferResult.failure(
-                            "Recipient " + leg.toWalletId() + " has insufficient funds for reversal");
+                            "Recipient " + origTo.id + " has insufficient funds for reversal");
                 }
-                projected.put(leg.toWalletId(), recipientProj - leg.amountCents());
-                projected.put(leg.fromWalletId(), Math.addExact(projected.get(leg.fromWalletId()), leg.amountCents()));
+                projected.put(origTo.id, Math.subtractExact(recipientProj, leg.amountCents()));
+                projected.put(leg.fromWalletId(),
+                        Math.addExact(projected.get(leg.fromWalletId()), leg.amountCents()));
             }
 
             String reversalTxId = UUID.randomUUID().toString();
@@ -345,7 +451,10 @@ final class WalletService {
                 origFrom.applyDeltaLocked(+leg.amountCents(),
                         LedgerEntry.credit(reversalTxId, leg.amountCents(), leg.currency(), origTo.id, originalTxId));
             }
-            return TransferResult.success(reversalTxId);
+            TransferResult result = new TransferResult(
+                    TransferResult.Status.SUCCESS, reversalTxId, "Reversed (" + reason + ")");
+            reversalResults.put(originalTxId, result);
+            return result;
         } finally {
             for (int i = lockedWallets.size() - 1; i >= 0; i--) lockedWallets.get(i).unlock();
         }
@@ -353,9 +462,18 @@ final class WalletService {
 
     // Atomic drain: reads exact shard balance UNDER canonical lock (zero TOCTOU race)
     void drainAllLocked(String fromWalletId, String toWalletId) {
+        if (fromWalletId == null || fromWalletId.isBlank() || toWalletId == null || toWalletId.isBlank()) {
+            throw new IllegalArgumentException("Wallet IDs must be non-blank");
+        }
+        if (fromWalletId.equals(toWalletId)) {
+            throw new IllegalArgumentException("Cannot drain wallet into itself: " + fromWalletId);
+        }
         Wallet from = getWallet(fromWalletId);
         Wallet to = getWallet(toWalletId);
-        Wallet first = from.id.compareTo(to.id) <= 0 ? from : to;
+        if (!from.currency.equals(to.currency)) {
+            throw new IllegalArgumentException("Currency mismatch during drain");
+        }
+        Wallet first = from.id.compareTo(to.id) < 0 ? from : to;
         Wallet second = (first == from) ? to : from;
         first.lock();
         try {
@@ -375,6 +493,7 @@ final class WalletService {
     }
 
     long totalSystemBalanceCents(Currency currency) {
+        Objects.requireNonNull(currency, "currency must not be null");
         long total = 0L;
         for (Wallet w : wallets.values()) {
             if (w.currency.equals(currency)) {
@@ -382,6 +501,33 @@ final class WalletService {
             }
         }
         return total;
+    }
+
+    // Verifies both per-wallet ledger reconciliation and global sum(CREDITS) - sum(DEBITS) == 0
+    long verifyDoubleEntryZeroSumCents(Currency currency) {
+        Objects.requireNonNull(currency, "currency must not be null");
+        long globalNetEntries = 0L;
+        for (Wallet w : wallets.values()) {
+            if (!w.currency.equals(currency)) continue;
+            long netWalletDelta = 0L;
+            for (LedgerEntry entry : w.getAllEntriesSnapshot()) {
+                if (entry.type() == EntryType.CREDIT) {
+                    netWalletDelta = Math.addExact(netWalletDelta, entry.amountCents());
+                    globalNetEntries = Math.addExact(globalNetEntries, entry.amountCents());
+                } else {
+                    netWalletDelta = Math.subtractExact(netWalletDelta, entry.amountCents());
+                    globalNetEntries = Math.subtractExact(globalNetEntries, entry.amountCents());
+                }
+            }
+            long expectedBalance = Math.addExact(w.initialBalanceCents, netWalletDelta);
+            if (expectedBalance != w.getBalanceCents()) {
+                throw new IllegalStateException("Ledger mismatch on wallet " + w.id);
+            }
+        }
+        if (globalNetEntries != 0L) {
+            throw new IllegalStateException("Double-entry imbalance: " + globalNetEntries);
+        }
+        return globalNetEntries;
     }
 
     private List<Wallet> resolveSortedDistinctWallets(List<TransferLeg> legs) {
@@ -396,10 +542,17 @@ final class WalletService {
     private static String fingerprintLegs(List<TransferLeg> legs) {
         StringBuilder sb = new StringBuilder();
         for (TransferLeg l : legs) {
-            sb.append(l.fromWalletId()).append('>').append(l.toWalletId())
-              .append(':').append(l.amountCents()).append(':').append(l.currency().getCurrencyCode()).append(';');
+            appendLengthPrefixed(sb, l.fromWalletId());
+            appendLengthPrefixed(sb, l.toWalletId());
+            sb.append(l.amountCents()).append(':');
+            appendLengthPrefixed(sb, l.currency().getCurrencyCode());
+            sb.append(';');
         }
         return sb.toString();
+    }
+
+    private static void appendLengthPrefixed(StringBuilder sb, String value) {
+        sb.append(value.length()).append(':').append(value).append('|');
     }
 }
 
@@ -411,7 +564,14 @@ final class ShardedMerchantWallet implements AutoCloseable {
 
     public ShardedMerchantWallet(
             String merchantId, Currency currency, int shardCount, WalletService walletService) {
-        this.walletService = Objects.requireNonNull(walletService);
+        if (merchantId == null || merchantId.isBlank()) {
+            throw new IllegalArgumentException("merchantId must be non-blank");
+        }
+        if (shardCount <= 0) {
+            throw new IllegalArgumentException("shardCount must be positive: " + shardCount);
+        }
+        Objects.requireNonNull(currency, "currency must not be null");
+        this.walletService = Objects.requireNonNull(walletService, "walletService must not be null");
         this.settlementWallet = walletService.createWallet(merchantId, currency, 0L);
         this.shards = IntStream.range(0, shardCount)
                 .mapToObj(i -> walletService.createWallet(merchantId + "#shard-" + i, currency, 0L))
@@ -422,6 +582,9 @@ final class ShardedMerchantWallet implements AutoCloseable {
     }
 
     public String pickCreditShardId(String payerWalletId) {
+        if (payerWalletId == null || payerWalletId.isBlank()) {
+            throw new IllegalArgumentException("payerWalletId must be non-blank");
+        }
         int idx = Math.floorMod(payerWalletId.hashCode(), shards.size());
         return shards.get(idx).id;
     }
@@ -438,8 +601,8 @@ final class ShardedMerchantWallet implements AutoCloseable {
         for (Wallet shard : shards) {
             try {
                 walletService.drainAllLocked(shard.id, settlementWallet.id);
-            } catch (Throwable t) {
-                // Log/metric alert — never let an exception kill scheduleAtFixedRate
+            } catch (RuntimeException ex) {
+                // Log/metric alert in production — keep scheduled sweeper alive across transient failures
             }
         }
     }

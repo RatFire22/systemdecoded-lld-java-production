@@ -1,430 +1,193 @@
 package in.systemdecoded.lld.logger;
 
-import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
+enum LogLevel {
+    TRACE(10), DEBUG(20), INFO(30), WARN(40), ERROR(50), FATAL(60);
 
-public class LoggerDemo {
-    static int pass = 0, fail = 0;
-    static void check(String desc, boolean condition) {
-        if (condition) { pass++; System.out.println("  PASS - " + desc); }
-        else { fail++; System.out.println("  FAIL - " + desc); }
+    final int severity;
+
+    LogLevel(int severity) {
+        this.severity = severity;
     }
 
-    // Wraps a sink so its very first write() call blocks on a latch, making
-    // queue backup deterministic to test instead of a timing race.
-    static LogAppender stallingAppender(InMemoryFileAppender sink, CountDownLatch releaseLatch) {
-        return new LogAppender() {
-            boolean first = true;
-            @Override public void write(LogRecord record) throws Exception {
-                if (first) { first = false; releaseLatch.await(); }
-                sink.write(record);
-            }
-        };
+    boolean isAtLeast(LogLevel threshold) {
+        return this.severity >= threshold.severity;
     }
 
-    public static void main(String[] args) throws Exception {
-
-        // ---- Test 1: non-blocking call latency, sync vs async, against a slow DB ----
-        System.out.println("Test 1: producer-side call latency stays low despite a slow DB appender");
-        {
-            SimulatedDatabaseAppender slowDb = new SimulatedDatabaseAppender(50, 0); // 50ms per write, never fails
-            AsyncAppenderWrapper dbWrapper = new AsyncAppenderWrapper("db", slowDb, LogLevel.DEBUG, 256, 256);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(dbWrapper));
-            Logger logger = mgr.getLogger("test1");
-
-            int n = 20;
-            long start = System.nanoTime();
-            for (int i = 0; i < n; i++) logger.info("async message " + i);
-            long asyncElapsedMs = (System.nanoTime() - start) / 1_000_000;
-
-            // Synchronous baseline: write straight to an equally-slow delegate
-            // (a separate instance, so it doesn't contaminate the async row
-            // count below) on the calling thread, no queue in between — this
-            // is the "bad" design the async wrapper exists to avoid.
-            SimulatedDatabaseAppender syncDb = new SimulatedDatabaseAppender(50, 0);
-            long syncStart = System.nanoTime();
-            for (int i = 0; i < n; i++) {
-                LogRecord r = new LogRecord(i, LogLevel.INFO, "sync message " + i);
-                try { syncDb.write(r); } catch (Exception ignored) {}
-            }
-            long syncElapsedMs = (System.nanoTime() - syncStart) / 1_000_000;
-
-            System.out.println("  async: " + n + " calls in " + asyncElapsedMs + "ms   sync: " + n + " calls in " + syncElapsedMs + "ms");
-            check("async producer calls return far faster than the 50ms/call sync baseline",
-                    asyncElapsedMs < syncElapsedMs / 4);
-            check("sync baseline roughly tracks n * 50ms (proves the delegate really is slow)",
-                    syncElapsedMs >= n * 45L);
-
-            dbWrapper.shutdown();
-            check("every message still lands in the DB after shutdown drains the queue",
-                    slowDb.rows.size() == n);
-        }
-
-        // ---- Test 2: appender isolation — a slow DB never delays Console/File ----
-        System.out.println("\nTest 2: one slow appender doesn't hold back the others");
-        {
-            SimulatedDatabaseAppender slowDb = new SimulatedDatabaseAppender(30, 0);
-            InMemoryFileAppender file = new InMemoryFileAppender();
-            AsyncAppenderWrapper dbW = new AsyncAppenderWrapper("db2", slowDb, LogLevel.DEBUG, 256, 256);
-            AsyncAppenderWrapper fileW = new AsyncAppenderWrapper("file2", file, LogLevel.DEBUG, 256, 256);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(dbW, fileW));
-            Logger logger = mgr.getLogger("test2");
-
-            int n = 15;
-            for (int i = 0; i < n; i++) logger.info("iso message " + i);
-            // Give the file appender (fast) generous time to fully drain while
-            // the DB appender (30ms/write) is still working through its queue.
-            Thread.sleep(150);
-            check("fast File appender has already delivered all messages while DB is still slow",
-                    file.lines.size() == n && dbW.getDelivered() < n);
-
-            dbW.shutdown();
-            fileW.shutdown();
-            check("DB appender eventually catches up to all messages once drained",
-                    slowDb.rows.size() == n);
-        }
-
-        // ---- Test 3: overflow policy — two lanes protect ERROR; a single shared lane doesn't ----
-        System.out.println("\nTest 3: two-lane overflow protects ERROR under a DEBUG/INFO flood — proven against a naive single-lane design, not just asserted");
-        {
-            // A deliberately-paused consumer: block the appender's own write()
-            // call so the queue backs up predictably instead of racing a real
-            // background thread — makes the overflow behavior deterministic
-            // to assert on rather than timing-dependent.
-            InMemoryFileAppender goodSink = new InMemoryFileAppender();
-            CountDownLatch goodLatch = new CountDownLatch(1);
-            LogAppender goodStaller = stallingAppender(goodSink, goodLatch);
-            AsyncAppenderWrapper wrapper = new AsyncAppenderWrapper("flood", goodStaller, LogLevel.DEBUG, 5, 5);
-            LogManager goodMgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(wrapper));
-            Logger goodLogger = goodMgr.getLogger("test3good");
-
-            goodLogger.info("kick"); // picked up immediately, stalls the consumer thread
-            Thread.sleep(50);
-            for (int i = 0; i < 20; i++) goodLogger.info("flood-info-" + i); // way over normalLane capacity (5)
-            for (int i = 0; i < 3; i++) goodLogger.error("flood-error-" + i); // well under errorLane capacity (5)
-            goodLatch.countDown();
-            wrapper.shutdown();
-
-            long goodErrorsDelivered = goodSink.lines.stream().filter(l -> l.contains("flood-error-")).count();
-            check("two-lane design: overflow drops excess DEBUG/INFO (dropped counter > 0)", wrapper.getDropped() > 0);
-            check("two-lane design: all 3 ERROR messages still get delivered despite the INFO flood",
-                    goodErrorsDelivered == 3);
-
-            // The SAME flood, through the naive single-shared-lane design.
-            InMemoryFileAppender naiveSink = new InMemoryFileAppender();
-            CountDownLatch naiveLatch = new CountDownLatch(1);
-            LogAppender naiveStaller = stallingAppender(naiveSink, naiveLatch);
-            NaiveSingleLaneAppenderWrapper naive = new NaiveSingleLaneAppenderWrapper("flood-naive", naiveStaller, 5);
-            // Dispatched directly (bypassing LogManager) since this naive class
-            // isn't an AsyncAppenderWrapper — it's a standalone proof fixture.
-            LogRecord kick = new LogRecord(0, LogLevel.INFO, "kick");
-            naive.offer(kick);
-            Thread.sleep(50);
-            for (int i = 0; i < 20; i++) naive.offer(new LogRecord(i + 1, LogLevel.INFO, "flood-info-" + i));
-            for (int i = 0; i < 3; i++) naive.offer(new LogRecord(i + 100, LogLevel.ERROR, "flood-error-" + i));
-            naiveLatch.countDown();
-            naive.shutdown();
-
-            long naiveErrorsDelivered = naiveSink.lines.stream().filter(l -> l.contains("flood-error-")).count();
-            check("naive single-lane design: at least one ERROR message is lost to the same INFO flood (proves the two-lane split isn't cosmetic)",
-                    naiveErrorsDelivered < 3);
-            System.out.println("  two-lane errors delivered: " + goodErrorsDelivered + "/3   naive single-lane errors delivered: " + naiveErrorsDelivered + "/3");
-        }
-
-        // ---- Test 4: duplicate suppression genuinely short-circuits the chain ----
-        System.out.println("\nTest 4: duplicate suppression drops repeats before they reach any appender");
-        {
-            InMemoryFileAppender file = new InMemoryFileAppender();
-            AsyncAppenderWrapper fileW = new AsyncAppenderWrapper("dup", file, LogLevel.DEBUG, 64, 64);
-            DuplicateSuppressionProcessor dupProcessor = new DuplicateSuppressionProcessor(1000);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), dupProcessor, new FormatterProcessor()),
-                    List.of(fileW));
-            Logger logger = mgr.getLogger("test4");
-
-            for (int i = 0; i < 10; i++) logger.info("identical retry failure"); // same message, 10x
-            logger.info("a genuinely different message");
-            Thread.sleep(100);
-            fileW.shutdown();
-
-            check("only the first occurrence of the repeated message reaches the appender (+1 distinct message)",
-                    file.lines.size() == 2);
-            check("the suppression processor's own counter agrees with what got dropped",
-                    dupProcessor.getSuppressedCount() == 9);
-        }
-
-        // ---- Test 5: consumer loop survives a write() exception instead of dying silently ----
-        System.out.println("\nTest 5: a failed write doesn't kill the background thread — proven against the naive unguarded loop");
-        {
-            int n = 6;
-            SimulatedDatabaseAppender flakyDb = new SimulatedDatabaseAppender(5, 3); // fails on the 3rd call only
-            AsyncAppenderWrapper dbW = new AsyncAppenderWrapper("flaky", flakyDb, LogLevel.DEBUG, 64, 64);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(dbW));
-            Logger logger = mgr.getLogger("test5");
-            for (int i = 0; i < n; i++) logger.info("db row " + i);
-            Thread.sleep(200);
-            dbW.shutdown();
-
-            check("exactly one write failure recorded (the simulated 3rd-call fault)", dbW.getWriteFailures() == 1);
-            check("every OTHER message still made it through despite the mid-stream failure",
-                    flakyDb.rows.size() == n - 1);
-
-            // The identical scenario through the naive no-try/catch loop.
-            SimulatedDatabaseAppender flakyDb2 = new SimulatedDatabaseAppender(5, 3);
-            NaiveSingleLaneAppenderWrapper naive = new NaiveSingleLaneAppenderWrapper("flaky-naive", flakyDb2, 64);
-            for (int i = 0; i < n; i++) naive.offer(new LogRecord(i, LogLevel.INFO, "db row " + i));
-            Thread.sleep(200);
-            naive.shutdown();
-
-            check("naive design: the background thread dies at the 3rd write and every message after it is silently lost",
-                    flakyDb2.rows.size() < n - 1);
-            System.out.println("  resilient design delivered: " + flakyDb.rows.size() + "/" + (n - 1)
-                    + " (excluding the 1 simulated fault)   naive design delivered: " + flakyDb2.rows.size() + "/" + (n - 1));
-        }
-
-        // ---- Test 6: same-severity ordering is preserved per appender ----
-        System.out.println("\nTest 6: within one severity, message order is preserved at each appender for a single producer");
-        {
-            InMemoryFileAppender file = new InMemoryFileAppender();
-            AsyncAppenderWrapper fileW = new AsyncAppenderWrapper("order", file, LogLevel.DEBUG, 128, 128);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(fileW));
-            Logger logger = mgr.getLogger("test6");
-
-            int n = 50;
-            for (int i = 0; i < n; i++) logger.info("seq-" + i); // all INFO => all one lane
-            Thread.sleep(100);
-            fileW.shutdown();
-
-            boolean inOrder = file.lines.size() == n;
-            if (inOrder) {
-                for (int i = 0; i < n; i++) {
-                    // Format ends with " - seq-<i>"; an exact suffix match avoids the
-                    // prefix-collision a bare contains() would have (e.g. "seq-1" in "seq-10").
-                    if (!file.lines.get(i).endsWith(" - seq-" + i)) { inOrder = false; break; }
-                }
-            }
-            check("all " + n + " same-severity messages arrive in the exact order logged", inOrder);
-        }
-
-        // ---- Test 7: concurrent producers, no crashes, no lost non-overflowed messages ----
-        System.out.println("\nTest 7: many concurrent producer threads, no corruption or lost messages under capacity");
-        {
-            InMemoryFileAppender file = new InMemoryFileAppender();
-            AsyncAppenderWrapper fileW = new AsyncAppenderWrapper("concurrent", file, LogLevel.DEBUG, 20_000, 20_000);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(fileW));
-            Logger logger = mgr.getLogger("test7");
-
-            int threads = 32, perThread = 200;
-            Thread[] pool = new Thread[threads];
-            for (int t = 0; t < threads; t++) {
-                final int id = t;
-                pool[t] = new Thread(() -> {
-                    for (int i = 0; i < perThread; i++) logger.info("t" + id + "-m" + i);
-                });
-            }
-            for (Thread th : pool) th.start();
-            for (Thread th : pool) th.join();
-            Thread.sleep(300);
-            fileW.shutdown();
-
-            check("all " + (threads * perThread) + " messages from " + threads + " concurrent threads delivered, none lost or duplicated",
-                    file.lines.size() == threads * perThread);
-        }
-
-        // ---- Test 8: per-target minimum severity ----
-        System.out.println("\nTest 8: each target independently honours its own minimum severity");
-        {
-            InMemoryFileAppender everything = new InMemoryFileAppender();
-            InMemoryFileAppender errorsOnly = new InMemoryFileAppender();
-            AsyncAppenderWrapper everythingW = new AsyncAppenderWrapper("all", everything, LogLevel.DEBUG, 256, 256);
-            AsyncAppenderWrapper errorsW = new AsyncAppenderWrapper("errs", errorsOnly, LogLevel.ERROR, 256, 256);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(everythingW, errorsW));
-            Logger logger = mgr.getLogger("test8");
-
-            logger.debug("d-msg");
-            logger.info("i-msg");
-            logger.error("e-msg");
-            Thread.sleep(100);
-            everythingW.shutdown();
-            errorsW.shutdown();
-
-            check("DEBUG-threshold target receives all 3 severities", everything.lines.size() == 3);
-            check("ERROR-threshold target on the SAME dispatch receives only the 1 ERROR",
-                    errorsOnly.lines.size() == 1 && errorsOnly.lines.get(0).contains("e-msg"));
-        }
-
-        // ---- Test 9: priority lanes intentionally REORDER across severities ----
-        System.out.println("\nTest 9: a later ERROR is delivered ahead of an earlier INFO — the deliberate cross-severity ordering trade");
-        {
-            InMemoryFileAppender sink = new InMemoryFileAppender();
-            CountDownLatch latch = new CountDownLatch(1);
-            LogAppender staller = stallingAppender(sink, latch);
-            AsyncAppenderWrapper w = new AsyncAppenderWrapper("reorder", staller, LogLevel.DEBUG, 16, 16);
-            LogManager mgr = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of(w));
-            Logger logger = mgr.getLogger("test9");
-
-            logger.info("kick");         // consumed immediately, stalls the consumer on its first write
-            Thread.sleep(50);
-            logger.info("earlier-info"); // logged FIRST, sits in the normal lane
-            logger.error("later-error"); // logged SECOND, sits in the (higher-priority) error lane
-            latch.countDown();
-            w.shutdown();
-
-            int errIdx = -1, infoIdx = -1;
-            for (int i = 0; i < sink.lines.size(); i++) {
-                if (sink.lines.get(i).contains("later-error")) errIdx = i;
-                if (sink.lines.get(i).contains("earlier-info")) infoIdx = i;
-            }
-            check("both messages are delivered", errIdx != -1 && infoIdx != -1);
-            check("the later ERROR lands BEFORE the earlier INFO — priority lanes trade total order for ERROR-first delivery, by design",
-                    errIdx != -1 && infoIdx != -1 && errIdx < infoIdx);
-        }
-
-        // ---- Test 10: singleton identity + testability escape hatch ----
-        System.out.println("\nTest 10: the shared LogManager is a true singleton, and forTesting() is genuinely independent");
-        {
-            check("getInstance() returns the same shared instance every time",
-                    LogManager.getInstance() == LogManager.getInstance());
-            LogManager isolated = LogManager.forTesting(
-                    List.of(new ThreadContextProcessor(), new FormatterProcessor()),
-                    List.of());
-            check("forTesting() returns a DISTINCT instance, never the shared singleton",
-                    isolated != LogManager.getInstance());
-        }
-
-        System.out.println("\n" + pass + " passed, " + fail + " failed");
-        if (fail > 0) System.exit(1);
+    boolean isHighPriority() {
+        return this.severity >= ERROR.severity;
     }
 }
 
-enum LogLevel { DEBUG, INFO, ERROR } // ordinal order IS severity order: DEBUG < INFO < ERROR
+enum LifecycleState { RUNNING, DRAINING, STOPPED }
 
-// The unit that flows through the Chain of Responsibility. Mutable ONLY while
-// on the producer thread inside LogManager.dispatch(); once it crosses into an
-// AsyncAppenderWrapper's queue it is wrapped as an immutable LogRecord (below)
-// and never touched by the producer again, so there is no shared mutable state
-// between producer and consumer threads.
+enum AdmissionResult { ACCEPTED, FILTERED, DROPPED_FULL, CALLER_RUN, REJECTED_CLOSING }
 
-class LogEvent {
-    final long sequence;
-    final LogLevel level;
-    final String loggerName;
-    String threadName;      // enriched by ThreadContextProcessor (see chain)
+enum BackpressurePolicy { PRIORITY_DROP, DROP_NEWEST, BLOCK, CALLER_RUNS }
+
+enum CircuitState { CLOSED, OPEN, HALF_OPEN }
+
+record LogEvent(
+    long timestampMillis,
+    String loggerName,
+    LogLevel level,
+    String threadName,
+    long threadSeq,
+    String rawMessage,
+    Map<String, String> mdcSnapshot,
+    String throwableSummary
+) {
+    LogEvent {
+        Objects.requireNonNull(loggerName, "loggerName");
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(threadName, "threadName");
+        Objects.requireNonNull(rawMessage, "rawMessage");
+        mdcSnapshot = (mdcSnapshot == null || mdcSnapshot.isEmpty()) ? Map.of() : Map.copyOf(mdcSnapshot);
+    }
+}
+
+final class MdcContext {
+    private static final ThreadLocal<Map<String, String>> CONTEXT =
+        ThreadLocal.withInitial(HashMap::new);
+
+    private MdcContext() {}
+
+    static void put(String key, String value) {
+        Objects.requireNonNull(key, "key");
+        if (value == null) {
+            CONTEXT.get().remove(key);
+        } else {
+            CONTEXT.get().put(key, value);
+        }
+    }
+
+    static String get(String key) {
+        return CONTEXT.get().get(key);
+    }
+
+    static void remove(String key) {
+        CONTEXT.get().remove(key);
+    }
+
+    static void clear() {
+        CONTEXT.remove();
+    }
+
+    static Map<String, String> snapshot() {
+        Map<String, String> current = CONTEXT.get();
+        return current.isEmpty() ? Map.of() : Map.copyOf(current);
+    }
+}
+
+// Mutable ONLY on the caller thread during the synchronous LogProcessor chain.
+// Frozen into an immutable LogEvent before crossing any thread boundary.
+final class LogEventContext {
     final long timestampMillis;
-    final String rawMessage;
-    String formattedText;   // filled in by the terminal FormatterProcessor
-
-    LogEvent(long sequence, LogLevel level, String loggerName, String rawMessage) {
-        this.sequence = sequence;
-        this.level = level;
-        this.loggerName = loggerName;
-        this.timestampMillis = System.currentTimeMillis(); // creation time is a construction fact
-        this.rawMessage = rawMessage;
-    }
-}
-
-// Immutable snapshot handed to appenders. Once constructed it is never mutated,
-// so it's safe to sit in a queue and be read by a different thread than the one
-// that created it, without any further synchronization.
-
-final class LogRecord {
-    final long sequence;
+    final String loggerName;
     final LogLevel level;
-    final String formattedText;
+    final String threadName;
+    final long threadSeq;
+    String message;
+    final Map<String, String> mdc;
+    final String throwableSummary;
 
-    LogRecord(long sequence, LogLevel level, String formattedText) {
-        this.sequence = sequence;
+    LogEventContext(
+        long timestampMillis,
+        String loggerName,
+        LogLevel level,
+        String threadName,
+        long threadSeq,
+        String message,
+        Map<String, String> mdc,
+        String throwableSummary
+    ) {
+        this.timestampMillis = timestampMillis;
+        this.loggerName = loggerName;
         this.level = level;
-        this.formattedText = formattedText;
+        this.threadName = threadName;
+        this.threadSeq = threadSeq;
+        this.message = message;
+        this.mdc = new LinkedHashMap<>(mdc);
+        this.throwableSummary = throwableSummary;
+    }
+
+    LogEvent toImmutableEvent() {
+        return new LogEvent(
+            timestampMillis,
+            loggerName,
+            level,
+            threadName,
+            threadSeq,
+            message,
+            mdc,
+            throwableSummary
+        );
     }
 }
 
-// Genuine Chain of Responsibility: each link can enrich the in-flight event AND
-// decide whether it continues at all. Returning false means "stop — this event
-// is dropped before it ever reaches an appender." That's a real, load-bearing
-// decision a link can make (see DuplicateSuppressionProcessor), not just a
-// pass-through wrapper around a single call. Per-appender severity filtering is
-// DELIBERATELY NOT one of these links — see the article for why collapsing
-// "should this exist at all" and "which sinks want it" into one chain is the
-// wrong shape for this problem.
-
+// Chain of Responsibility: runs synchronously on caller thread for enrichment/redaction/veto.
 interface LogProcessor {
-    boolean process(LogEvent event);
+    boolean process(LogEventContext ctx);
 }
 
-// Genuine enrichment link: stamps the PRODUCER thread's name onto the event.
-// This runs on the caller's thread (the chain is synchronous in dispatch), so
-// Thread.currentThread() is the thread that actually logged — capturing it here
-// rather than later on the consumer thread is the whole point. A real framework
-// would also copy MDC/diagnostic-context here; this is the minimal honest
-// version of that job, not a no-op placeholder.
-class ThreadContextProcessor implements LogProcessor {
-    @Override public boolean process(LogEvent event) {
-        event.threadName = Thread.currentThread().getName();
-        return true;
-    }
-}
-
-// Log-flood throttling: the same exact message from the same logger, repeated
-// within the suppression window, is dropped after the first occurrence rather
-// than hammering every appender (and the disk/DB behind them) with thousands of
-// identical lines during an incident. This is a real production technique
-// (Logback calls it duplicate/burst filtering), and it is the one link in this
-// chain that actually exercises the "stop the chain" half of CoR.
-
-class DuplicateSuppressionProcessor implements LogProcessor {
+final class DuplicateSuppressionProcessor implements LogProcessor {
     private final long windowNanos;
     private final int maxKeys;
-    private final ConcurrentHashMap<String, Long> lastEmittedAtNanos = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> lastEmittedNanos = new ConcurrentHashMap<>();
     private final AtomicLong suppressedCount = new AtomicLong();
 
-    DuplicateSuppressionProcessor(long windowMillis) {
-        this(windowMillis, 10_000);
-    }
-
-    DuplicateSuppressionProcessor(long windowMillis, int maxKeys) {
-        this.windowNanos = TimeUnit.MILLISECONDS.toNanos(windowMillis);
+    DuplicateSuppressionProcessor(Duration window, int maxKeys) {
+        if (window == null || window.isNegative() || window.isZero()) {
+            throw new IllegalArgumentException("window must be positive");
+        }
+        if (maxKeys <= 0) {
+            throw new IllegalArgumentException("maxKeys must be positive");
+        }
+        this.windowNanos = window.toNanos();
         this.maxKeys = maxKeys;
     }
 
     @Override
-    public boolean process(LogEvent event) {
-        String key = event.loggerName + "\u0000" + event.rawMessage;
-        long now = System.nanoTime();
-        if (lastEmittedAtNanos.size() >= maxKeys && !lastEmittedAtNanos.containsKey(key)) {
-            return true; // Bounded cap: fail-open rather than OOMing
+    public boolean process(LogEventContext ctx) {
+        if (ctx.level == LogLevel.FATAL) {
+            return true; // Never suppress FATAL signals
         }
+        String key = ctx.loggerName + "\u0000" + ctx.level.name() + "\u0000" + ctx.message;
+        long now = System.nanoTime();
+
+        if (!lastEmittedNanos.containsKey(key) && lastEmittedNanos.size() >= maxKeys) {
+            // Reclaim expired keys once before failing open to avoid permanent lock-out
+            lastEmittedNanos.entrySet().removeIf(e -> (now - e.getValue()) >= windowNanos);
+            if (lastEmittedNanos.size() >= maxKeys) {
+                return true; // Bounded cap: fail-open rather than OOMing
+            }
+        }
+
         boolean[] emit = {false};
-        lastEmittedAtNanos.compute(key, (k, last) -> {
+        lastEmittedNanos.compute(key, (k, last) -> {
             if (last == null || (now - last) >= windowNanos) {
                 emit[0] = true;
-                return now; // Update ONLY when emitted — never silences sustained outages!
+                return now; // Update timestamp ONLY when emitted so sustained outages still surface
             }
             return last;
         });
+
         if (!emit[0]) {
             suppressedCount.incrementAndGet();
             return false;
@@ -432,312 +195,662 @@ class DuplicateSuppressionProcessor implements LogProcessor {
         return true;
     }
 
-    long getSuppressedCount() { return suppressedCount.get(); }
+    long suppressedCount() {
+        return suppressedCount.get();
+    }
 }
 
-// Terminal link: always continues (returns true) — its job is to produce the
-// final formatted string, not to gate anything.
-
-class FormatterProcessor implements LogProcessor {
+final class SecretRedactionProcessor implements LogProcessor {
     @Override
-    public boolean process(LogEvent event) {
-        event.formattedText = "[" + event.timestampMillis + "] [" + event.level + "] "
-                + "[" + event.threadName + "] " + event.loggerName + " - " + event.rawMessage;
+    public boolean process(LogEventContext ctx) {
+        if (ctx.message != null && ctx.message.contains("password=")) {
+            ctx.message = ctx.message.replaceAll("password=\\S+", "password=[REDACTED]");
+        }
         return true;
     }
 }
 
-// The abstraction every output target adapts to. Deliberately tiny: one method
-// that can fail, one that flushes. Everything about HOW writes get here
-// asynchronously — queues, lanes, a dedicated thread, overflow policy — lives
-// one layer up in AsyncAppenderWrapper, never in an implementation of this
-// interface. That separation is what makes this a Bridge (below), not just an
-// Adapter.
+interface LogFormatter {
+    String format(LogEvent event);
+}
+
+final class PatternLogFormatter implements LogFormatter {
+    @Override
+    public String format(LogEvent event) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append('[').append(Instant.ofEpochMilli(event.timestampMillis())).append("] ")
+          .append('[').append(event.level().name()).append("] ")
+          .append('[').append(event.threadName()).append('#').append(event.threadSeq()).append("] ")
+          .append(event.loggerName());
+        if (!event.mdcSnapshot().isEmpty()) {
+            sb.append(' ').append(event.mdcSnapshot());
+        }
+        sb.append(" - ").append(event.rawMessage());
+        if (event.throwableSummary() != null) {
+            sb.append(" | err=").append(event.throwableSummary());
+        }
+        return sb.toString();
+    }
+}
+
+final class JsonLogFormatter implements LogFormatter {
+    @Override
+    public String format(LogEvent event) {
+        StringBuilder sb = new StringBuilder(160);
+        sb.append('{')
+          .append("\"ts\":").append(event.timestampMillis()).append(',')
+          .append("\"level\":\"").append(event.level().name()).append("\",")
+          .append("\"logger\":\"").append(escape(event.loggerName())).append("\",")
+          .append("\"thread\":\"").append(escape(event.threadName())).append("\",")
+          .append("\"seq\":").append(event.threadSeq()).append(',')
+          .append("\"msg\":\"").append(escape(event.rawMessage())).append('"');
+        if (!event.mdcSnapshot().isEmpty()) {
+            sb.append(",\"mdc\":{");
+            boolean first = true;
+            for (Map.Entry<String, String> entry : event.mdcSnapshot().entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append('"').append(escape(entry.getKey())).append("\":\"")
+                  .append(escape(entry.getValue())).append('"');
+            }
+            sb.append('}');
+        }
+        if (event.throwableSummary() != null) {
+            sb.append(",\"error\":\"").append(escape(event.throwableSummary())).append('"');
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static String escape(String s) {
+        if (s == null) return "";
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.toString();
+    }
+}
 
 interface LogAppender {
-    void write(LogRecord record) throws Exception;
-    default void flush() {}
+    String name();
+    void writeBatch(List<LogEvent> events) throws Exception;
+    default void flush() throws Exception {}
+    default void close() throws Exception {}
 }
 
-// Adapter: makes java.io's blocking println API conform to LogAppender.
+final class ConsoleAppender implements LogAppender {
+    private final String name;
+    private final PrintStream out;
+    private final LogFormatter formatter;
 
-class ConsoleAppender implements LogAppender {
-    private final java.io.PrintStream out;
-    ConsoleAppender(java.io.PrintStream out) { this.out = out; }
-    @Override public void write(LogRecord record) { out.println(record.formattedText); }
-}
-
-// Adapter: makes a plain in-memory buffer look like a durable file target for
-// this demo, so the article's own test process doesn't litter the filesystem.
-// A real FileAppender would wrap BufferedWriter/FileChannel behind this exact
-// same write(LogRecord) signature — the appender interface doesn't change.
-
-class InMemoryFileAppender implements LogAppender {
-    final List<String> lines = new CopyOnWriteArrayList<>();
-    @Override public void write(LogRecord record) { lines.add(record.formattedText); }
-}
-
-// Adapter over a simulated slow, occasionally-flaky DB client — the whole
-// reason the async design exists. Real JDBC round-trips are milliseconds-to-
-// tens-of-milliseconds; this sleeps to make that cost visible and measurable
-// in a test rather than asserting it by assumption.
-
-class SimulatedDatabaseAppender implements LogAppender {
-    final List<String> rows = new CopyOnWriteArrayList<>();
-    private final long simulatedLatencyMillis;
-    private final AtomicLong callCount = new AtomicLong();
-    private final long failOnCallNumber; // 0 = never fail
-
-    SimulatedDatabaseAppender(long simulatedLatencyMillis, long failOnCallNumber) {
-        this.simulatedLatencyMillis = simulatedLatencyMillis;
-        this.failOnCallNumber = failOnCallNumber;
+    ConsoleAppender(String name, PrintStream out, LogFormatter formatter) {
+        this.name = Objects.requireNonNull(name, "name");
+        this.out = Objects.requireNonNull(out, "out");
+        this.formatter = Objects.requireNonNull(formatter, "formatter");
     }
 
     @Override
-    public void write(LogRecord record) throws Exception {
-        long n = callCount.incrementAndGet();
-        Thread.sleep(simulatedLatencyMillis); // stands in for a real network/DB round trip
-        if (failOnCallNumber > 0 && n == failOnCallNumber) {
-            throw new java.sql.SQLException("simulated transient DB failure on call " + n);
+    public String name() { return name; }
+
+    @Override
+    public synchronized void writeBatch(List<LogEvent> events) {
+        for (LogEvent e : events) {
+            out.println(formatter.format(e));
         }
-        rows.add(record.formattedText);
+    }
+
+    @Override
+    public synchronized void flush() {
+        out.flush();
     }
 }
 
-// The Bridge. This class is the "how do we dispatch" hierarchy; LogAppender
-// implementations are the "where do bytes go" hierarchy. Either can change
-// without touching the other: swap this for a thread-pool-backed variant, or a
-// synchronous pass-through used in unit tests, and every ConsoleAppender /
-// FileAppender / DatabaseAppender keeps working unmodified. That's a real axis
-// of independent variation, unlike the classic Adapter role the appenders
-// themselves play over heterogeneous native write APIs.
-//
-// Owns: one bounded queue per severity lane, a dedicated consumer thread, and
-// the overflow policy. Two lanes, not one, is the load-bearing decision: a
-// burst of DEBUG/INFO under overload can never crowd ERROR out of the queue,
-// because ERROR lives in its own lane that the consumer always drains first.
+final class FileAppender implements LogAppender {
+    private final String name;
+    private final BufferedWriter writer;
+    private final LogFormatter formatter;
+    private boolean closed = false;
 
-class AsyncAppenderWrapper {
-    private final LogAppender delegate;
+    FileAppender(String name, Path path, LogFormatter formatter) throws IOException {
+        this.name = Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(path, "path");
+        this.formatter = Objects.requireNonNull(formatter, "formatter");
+        if (path.getParent() != null) {
+            Files.createDirectories(path.getParent());
+        }
+        this.writer = Files.newBufferedWriter(
+            path,
+            StandardCharsets.UTF_8,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.APPEND
+        );
+    }
+
+    @Override
+    public String name() { return name; }
+
+    @Override
+    public synchronized void writeBatch(List<LogEvent> events) throws IOException {
+        if (closed) throw new IOException("FileAppender is closed: " + name);
+        for (LogEvent e : events) {
+            writer.write(formatter.format(e));
+            writer.newLine();
+        }
+        writer.flush();
+    }
+
+    @Override
+    public synchronized void flush() throws IOException {
+        if (!closed) {
+            writer.flush();
+        }
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (!closed) {
+            closed = true;
+            writer.flush();
+            writer.close();
+        }
+    }
+}
+
+final class SinkWorker {
+    private static final int HIGH_TO_NORMAL_RATIO = 4;
+
+    private final LogAppender appender;
     private final LogLevel minLevel;
-    private final int errorCap;
+    private final int highCap;
     private final int normalCap;
-    private final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
-    private final java.util.concurrent.locks.Condition notEmpty = lock.newCondition();
-    private final java.util.ArrayDeque<LogRecord> errorLane;
-    private final java.util.ArrayDeque<LogRecord> normalLane;
-    private final AtomicLong delivered = new AtomicLong();
-    private final AtomicLong dropped = new AtomicLong();
-    private final AtomicLong writeFailures = new AtomicLong();
-    private boolean running = true;
-    private final Thread consumerThread;
+    private final int maxBatchSize;
+    private final BackpressurePolicy backpressurePolicy;
+    private final int failureThreshold;
+    private final long openDurationNanos;
 
-    AsyncAppenderWrapper(String name, LogAppender delegate, LogLevel minLevel,
-                         int errorLaneCapacity, int normalLaneCapacity) {
-        this.delegate = delegate;
-        this.minLevel = minLevel;
-        this.errorCap = errorLaneCapacity;
-        this.normalCap = normalLaneCapacity;
-        this.errorLane = new java.util.ArrayDeque<>(errorLaneCapacity);
-        this.normalLane = new java.util.ArrayDeque<>(normalLaneCapacity);
-        this.consumerThread = new Thread(this::consumeLoop, "appender-" + name);
-        this.consumerThread.setDaemon(true);
-        this.consumerThread.start();
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition notEmpty = lock.newCondition();
+    private final Condition notFull = lock.newCondition();
+    private final ArrayDeque<LogEvent> highQueue;
+    private final ArrayDeque<LogEvent> normalQueue;
+    private boolean draining = false; // Strictly guarded by `lock`
+    private int highStreak = 0;
+
+    private volatile CircuitState circuitState = CircuitState.CLOSED;
+    private int consecutiveFailures = 0;
+    private long openUntilNanos = 0L;
+
+    private final AtomicLong deliveredCount = new AtomicLong();
+    private final AtomicLong droppedCount = new AtomicLong();
+    private final AtomicLong callerRunCount = new AtomicLong();
+    private final AtomicLong sinkErrorCount = new AtomicLong();
+    private final Thread workerThread;
+
+    SinkWorker(
+        LogAppender appender,
+        LogLevel minLevel,
+        int highCap,
+        int normalCap,
+        int maxBatchSize,
+        BackpressurePolicy backpressurePolicy
+    ) {
+        this(appender, minLevel, highCap, normalCap, maxBatchSize, backpressurePolicy, 3, Duration.ofSeconds(5));
     }
 
-    LogLevel getMinLevel() { return minLevel; }
+    SinkWorker(
+        LogAppender appender,
+        LogLevel minLevel,
+        int highCap,
+        int normalCap,
+        int maxBatchSize,
+        BackpressurePolicy backpressurePolicy,
+        int failureThreshold,
+        Duration openDuration
+    ) {
+        this.appender = Objects.requireNonNull(appender, "appender");
+        this.minLevel = Objects.requireNonNull(minLevel, "minLevel");
+        if (highCap <= 0) throw new IllegalArgumentException("highCap must be positive");
+        if (!minLevel.isHighPriority() && normalCap <= 0) {
+            throw new IllegalArgumentException("normalCap must be positive when minLevel accepts normal events");
+        }
+        if (normalCap < 0) throw new IllegalArgumentException("normalCap cannot be negative");
+        if (maxBatchSize <= 0) throw new IllegalArgumentException("maxBatchSize must be positive");
+        if (failureThreshold <= 0) throw new IllegalArgumentException("failureThreshold must be positive");
+        Objects.requireNonNull(backpressurePolicy, "backpressurePolicy");
+        Objects.requireNonNull(openDuration, "openDuration");
 
-    void offer(LogRecord record) {
-        if (record.level.ordinal() < minLevel.ordinal()) return;
-        boolean isError = record.level == LogLevel.ERROR;
+        this.highCap = highCap;
+        this.normalCap = normalCap;
+        this.maxBatchSize = maxBatchSize;
+        this.backpressurePolicy = backpressurePolicy;
+        this.failureThreshold = failureThreshold;
+        this.openDurationNanos = Math.max(1L, openDuration.toNanos());
+        this.highQueue = new ArrayDeque<>(highCap);
+        this.normalQueue = new ArrayDeque<>(Math.max(1, normalCap));
+        this.workerThread = new Thread(this::runLoop, "log-sink-" + appender.name());
+        this.workerThread.setDaemon(true);
+        this.workerThread.start();
+    }
+
+    AdmissionResult offer(LogEvent event) {
+        if (!event.level().isAtLeast(minLevel)) {
+            return AdmissionResult.FILTERED;
+        }
+        boolean isHigh = event.level().isHighPriority();
+        boolean runOnCaller = false;
+
         lock.lock();
         try {
-            if (!running) return;
-            java.util.ArrayDeque<LogRecord> lane = isError ? errorLane : normalLane;
-            int cap = isError ? errorCap : normalCap;
-            if (lane.size() >= cap) {
-                if (isError) {
-                    lane.pollFirst(); // Evict oldest error to preserve freshest incident signal
-                    dropped.incrementAndGet();
-                } else {
-                    dropped.incrementAndGet();
-                    return;
+            if (draining) {
+                return AdmissionResult.REJECTED_CLOSING;
+            }
+            ArrayDeque<LogEvent> target = isHigh ? highQueue : normalQueue;
+            int cap = isHigh ? highCap : normalCap;
+
+            if (target.size() >= cap) {
+                switch (backpressurePolicy) {
+                    case PRIORITY_DROP -> {
+                        if (isHigh) {
+                            target.pollFirst(); // Evict oldest high-priority event to keep freshest error
+                            droppedCount.incrementAndGet();
+                        } else {
+                            droppedCount.incrementAndGet();
+                            return AdmissionResult.DROPPED_FULL;
+                        }
+                    }
+                    case DROP_NEWEST -> {
+                        droppedCount.incrementAndGet();
+                        return AdmissionResult.DROPPED_FULL;
+                    }
+                    case BLOCK -> {
+                        while (target.size() >= cap && !draining) {
+                            try {
+                                notFull.await();
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                droppedCount.incrementAndGet();
+                                return AdmissionResult.DROPPED_FULL;
+                            }
+                        }
+                        if (draining) {
+                            return AdmissionResult.REJECTED_CLOSING;
+                        }
+                    }
+                    case CALLER_RUNS -> runOnCaller = true;
                 }
             }
-            lane.addLast(record);
-            notEmpty.signal(); // Wakes consumer immediately — zero 200ms poll delay on ERROR
+
+            if (!runOnCaller) {
+                target.addLast(event);
+                notEmpty.signal();
+                return AdmissionResult.ACCEPTED;
+            }
         } finally {
             lock.unlock();
         }
-    }
 
-    private void consumeLoop() {
-        while (true) {
-            LogRecord r;
-            lock.lock();
-            try {
-                while (errorLane.isEmpty() && normalLane.isEmpty()) {
-                    if (!running) return;
-                    notEmpty.await();
-                }
-                r = !errorLane.isEmpty() ? errorLane.pollFirst() : normalLane.pollFirst();
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-                return;
-            } finally {
-                lock.unlock();
-            }
-            if (r != null) {
-                try {
-                    delegate.write(r);
-                    delivered.incrementAndGet();
-                } catch (Throwable writeError) {
-                    writeFailures.incrementAndGet();
-                }
-            }
+        // CALLER_RUNS executes outside SinkWorker.lock so consumer never blocks behind caller I/O
+        try {
+            appender.writeBatch(List.of(event));
+            deliveredCount.incrementAndGet();
+            callerRunCount.incrementAndGet();
+            return AdmissionResult.CALLER_RUN;
+        } catch (Throwable t) {
+            sinkErrorCount.incrementAndGet();
+            droppedCount.incrementAndGet();
+            return AdmissionResult.DROPPED_FULL;
         }
     }
 
-    void shutdown() {
+    void initiateDrain() {
         lock.lock();
         try {
-            running = false;
+            draining = true;
             notEmpty.signalAll();
+            notFull.signalAll();
         } finally {
             lock.unlock();
         }
-        try { consumerThread.join(); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-        delegate.flush();
     }
 
-    long getDelivered() { return delivered.get(); }
-    long getDropped() { return dropped.get(); }
-    long getWriteFailures() { return writeFailures.get(); }
-}
-
-// The naive shape most first-draft implementations reach for: ONE shared
-// bounded queue for every severity (no priority lane), and a consumer loop
-// with no guard around the actual write. Exists ONLY to make two real failure
-// modes empirically observable in Verification below, side by side with the
-// real AsyncAppenderWrapper — not part of the actual design.
-class NaiveSingleLaneAppenderWrapper {
-    private final LogAppender delegate;
-    private final ArrayBlockingQueue<LogRecord> queue;
-    private volatile boolean running = true;
-    private final Thread consumerThread;
-
-    NaiveSingleLaneAppenderWrapper(String name, LogAppender delegate, int capacity) {
-        this.delegate = delegate;
-        this.queue = new ArrayBlockingQueue<>(capacity);
-        this.consumerThread = new Thread(this::consumeLoop, "naive-" + name);
-        this.consumerThread.setDaemon(true);
-        this.consumerThread.setUncaughtExceptionHandler((t, e) -> {}); // the bug: dies with no trace, no signal, nothing
-        this.consumerThread.start();
+    boolean awaitTermination(long remainingNanos) throws InterruptedException {
+        if (remainingNanos <= 0L) return !workerThread.isAlive();
+        workerThread.join(remainingNanos / 1_000_000L, (int) (remainingNanos % 1_000_000L));
+        return !workerThread.isAlive();
     }
 
-    // No severity awareness at all: a flood of DEBUG/INFO and a handful of
-    // ERROR compete for the exact same slots, first-come first-served.
-    void offer(LogRecord record) { queue.offer(record); }
+    void forceInterrupt() {
+        workerThread.interrupt();
+    }
 
-    private void consumeLoop() {
-        while (running || !queue.isEmpty()) {
-            LogRecord r;
-            try { r = queue.poll(200, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { return; }
-            if (r != null) {
-                try { delegate.write(r); } catch (Exception e) { throw new RuntimeException(e); } // NO recovery — propagates and kills the thread
+    private void runLoop() {
+        List<LogEvent> batch = new ArrayList<>(maxBatchSize);
+        try {
+            while (true) {
+                batch.clear();
+                if (circuitState == CircuitState.OPEN && (System.nanoTime() - openUntilNanos) >= 0L) {
+                    circuitState = CircuitState.HALF_OPEN;
+                }
+                int limit = (circuitState == CircuitState.HALF_OPEN) ? 1 : maxBatchSize;
+                if (!drainBatch(batch, limit)) {
+                    break;
+                }
+                deliverBatchSafely(batch);
             }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            closeAppenderSafely();
         }
     }
 
-    void shutdown() {
-        running = false;
-        try { consumerThread.join(1000); } catch (InterruptedException ignored) {}
+    private boolean drainBatch(List<LogEvent> out, int limit) throws InterruptedException {
+        lock.lock();
+        try {
+            while (highQueue.isEmpty() && normalQueue.isEmpty()) {
+                if (draining) return false;
+                notEmpty.await();
+            }
+            while (out.size() < limit && (!highQueue.isEmpty() || !normalQueue.isEmpty())) {
+                if (!highQueue.isEmpty() && (normalQueue.isEmpty() || highStreak < HIGH_TO_NORMAL_RATIO)) {
+                    out.add(highQueue.pollFirst());
+                    highStreak++;
+                } else {
+                    out.add(normalQueue.pollFirst());
+                    highStreak = 0;
+                }
+            }
+            notFull.signalAll();
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void deliverBatchSafely(List<LogEvent> batch) {
+        if (circuitState == CircuitState.OPEN) {
+            if ((System.nanoTime() - openUntilNanos) < 0L) {
+                droppedCount.addAndGet(batch.size());
+                return;
+            }
+            circuitState = CircuitState.HALF_OPEN;
+            if (!tryWrite(List.of(batch.get(0)))) {
+                droppedCount.addAndGet(batch.size() - 1);
+                return;
+            }
+            if (batch.size() > 1) {
+                tryWrite(batch.subList(1, batch.size()));
+            }
+            return;
+        }
+        tryWrite(batch);
+    }
+
+    private boolean tryWrite(List<LogEvent> batch) {
+        try {
+            appender.writeBatch(batch);
+            deliveredCount.addAndGet(batch.size());
+            consecutiveFailures = 0;
+            circuitState = CircuitState.CLOSED;
+            return true;
+        } catch (Throwable t) {
+            // Catch Throwable (not just Exception) so Errors never kill workerThread silently.
+            sinkErrorCount.incrementAndGet();
+            droppedCount.addAndGet(batch.size());
+            consecutiveFailures++;
+            if (circuitState == CircuitState.HALF_OPEN || consecutiveFailures >= failureThreshold) {
+                circuitState = CircuitState.OPEN;
+                openUntilNanos = System.nanoTime() + openDurationNanos;
+            }
+            return false;
+        }
+    }
+
+    private void closeAppenderSafely() {
+        try {
+            appender.flush();
+            appender.close();
+        } catch (Throwable t) {
+            sinkErrorCount.incrementAndGet();
+        }
+    }
+
+    LogLevel minLevel() { return minLevel; }
+    CircuitState circuitState() { return circuitState; }
+    long deliveredCount() { return deliveredCount.get(); }
+    long droppedCount() { return droppedCount.get(); }
+    long callerRunCount() { return callerRunCount.get(); }
+    long sinkErrorCount() { return sinkErrorCount.get(); }
+}
+
+record LoggerConfig(
+    LogLevel rootMinLevel,
+    Map<String, LogLevel> loggerLevels,
+    List<SinkWorker> workers
+) {
+    LoggerConfig {
+        Objects.requireNonNull(rootMinLevel, "rootMinLevel");
+        loggerLevels = (loggerLevels == null) ? Map.of() : Map.copyOf(loggerLevels);
+        workers = (workers == null) ? List.of() : List.copyOf(workers);
+    }
+
+    LoggerConfig(LogLevel rootMinLevel, List<SinkWorker> workers) {
+        this(rootMinLevel, Map.of(), workers);
+    }
+
+    // Hierarchical dot-delimited logger level resolution (most specific ancestor wins)
+    LogLevel effectiveMinLevel(String loggerName) {
+        if (loggerLevels.isEmpty()) return rootMinLevel;
+        String candidate = loggerName;
+        while (candidate != null && !candidate.isEmpty()) {
+            LogLevel match = loggerLevels.get(candidate);
+            if (match != null) return match;
+            int dot = candidate.lastIndexOf('.');
+            candidate = (dot > 0) ? candidate.substring(0, dot) : "";
+        }
+        return rootMinLevel;
     }
 }
 
-// The Singleton — deliberately, and for a different reason than this series
-// usually accepts one (see the eager-init and forTesting notes inside the class).
 final class LogManager {
-    // EAGER singleton: the shared, process-wide instance is built once at class
-    // load and never reassigned. Eager (a plain static final) sidesteps the
-    // classic double-checked-locking trap entirely — there is no lazy check to
-    // get wrong, so no volatile-on-the-instance-field mistake to make. This is
-    // the ONE legitimate singleton in this series: it coordinates genuinely
-    // process-wide resources (a real deployment's shared file handle / DB
-    // connection / background threads), where a second independent instance
-    // isn't redundant, it's a bug (two consumer threads racing the same file).
-    private static final LogManager INSTANCE = new LogManager(defaultChain(), defaultAppenders());
+    private static final ThreadLocal<Long> THREAD_SEQ = ThreadLocal.withInitial(() -> 0L);
+    private static final ThreadLocal<Boolean> IN_LOG_CALL = ThreadLocal.withInitial(() -> false);
 
-    private final List<LogProcessor> chain;
-    private final List<AsyncAppenderWrapper> appenders;
-    private final AtomicLong sequenceGenerator = new AtomicLong();
+    private final Object lifecycleLock = new Object();
+    private volatile LifecycleState lifecycle = LifecycleState.RUNNING;
+    private final AtomicReference<LoggerConfig> configRef;
+    private final List<LogProcessor> processors;
+    private final ConcurrentHashMap<String, Logger> loggers = new ConcurrentHashMap<>();
+    private final ExecutorService retirementExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
-    private LogManager(List<LogProcessor> chain, List<AsyncAppenderWrapper> appenders) {
-        this.chain = chain;
-        this.appenders = appenders;
+    LogManager(LoggerConfig initialConfig, List<LogProcessor> processors) {
+        this.configRef = new AtomicReference<>(Objects.requireNonNull(initialConfig, "initialConfig"));
+        this.processors = (processors == null) ? List.of() : List.copyOf(processors);
     }
 
-    private static List<LogProcessor> defaultChain() {
-        return List.of(new ThreadContextProcessor(), new DuplicateSuppressionProcessor(1000), new FormatterProcessor());
+    LogManager(LoggerConfig initialConfig) {
+        this(initialConfig, List.of());
     }
 
-    private static List<AsyncAppenderWrapper> defaultAppenders() {
-        return List.of(new AsyncAppenderWrapper("default-console", new ConsoleAppender(System.out), LogLevel.INFO, 256, 4096));
+    Logger getLogger(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Logger name must be non-blank");
+        }
+        return loggers.computeIfAbsent(name.trim(), n -> new Logger(n, this));
     }
 
-    // The production accessor — always the same shared instance.
-    public static LogManager getInstance() { return INSTANCE; }
-
-    // The testability escape hatch: builds a FULLY INDEPENDENT instance that is
-    // NEVER assigned to the shared static field above, so tests can spin up
-    // isolated managers side by side without the production path giving up its
-    // one real singleton. This is how this design keeps the Singleton AND stays
-    // testable, instead of treating those as mutually exclusive.
-    static LogManager forTesting(List<LogProcessor> chain, List<AsyncAppenderWrapper> appenders) {
-        return new LogManager(chain, appenders);
+    Logger getLogger(Class<?> clazz) {
+        Objects.requireNonNull(clazz, "clazz");
+        return getLogger(clazz.getName());
     }
 
-    Logger getLogger(String name) { return new Logger(name, this); }
+    boolean isEnabled(String loggerName, LogLevel level) {
+        if (lifecycle != LifecycleState.RUNNING || level == null) return false;
+        LoggerConfig cfg = configRef.get();
+        return level.isAtLeast(cfg.effectiveMinLevel(loggerName));
+    }
 
-    // The whole non-blocking contract lives here. Nothing below this line does
-    // network or disk I/O on the calling thread — the chain is pure in-memory
-    // transformation, and dispatch to each appender is a non-blocking queue
-    // offer (see AsyncAppenderWrapper.offer).
-    void dispatch(LogLevel level, String loggerName, String message) {
-        boolean anyAccepts = false;
-        for (AsyncAppenderWrapper appender : appenders) {
-            if (level.ordinal() >= appender.getMinLevel().ordinal()) {
-                anyAccepts = true;
-                break;
+    void log(String loggerName, LogLevel level, Supplier<String> messageSupplier, Throwable throwable) {
+        if (loggerName == null || loggerName.isBlank() || level == null) return;
+        if (lifecycle != LifecycleState.RUNNING) return;
+        if (Boolean.TRUE.equals(IN_LOG_CALL.get())) return; // Prevent recursive StackOverflowError
+
+        LoggerConfig cfg = configRef.get();
+        if (!level.isAtLeast(cfg.effectiveMinLevel(loggerName))) {
+            return; // Fast-path exit BEFORE evaluating supplier or allocating LogEvent
+        }
+
+        IN_LOG_CALL.set(true);
+        try {
+            String rawMsg;
+            try {
+                rawMsg = (messageSupplier == null) ? "null" : String.valueOf(messageSupplier.get());
+            } catch (Throwable supplierErr) {
+                rawMsg = "<message supplier threw " + supplierErr.getClass().getSimpleName() + ">";
+            }
+
+            long seq = THREAD_SEQ.get() + 1L;
+            THREAD_SEQ.set(seq);
+            String errSummary = (throwable == null)
+                ? null
+                : throwable.getClass().getSimpleName() + ": " + String.valueOf(throwable.getMessage());
+
+            LogEventContext ctx = new LogEventContext(
+                System.currentTimeMillis(),
+                loggerName,
+                level,
+                Thread.currentThread().getName(),
+                seq,
+                rawMsg,
+                MdcContext.snapshot(),
+                errSummary
+            );
+
+            for (LogProcessor processor : processors) {
+                if (!processor.process(ctx)) {
+                    return; // Vetoed by Chain of Responsibility (e.g., duplicate flood suppressed)
+                }
+            }
+
+            LogEvent event = ctx.toImmutableEvent();
+            for (SinkWorker worker : cfg.workers()) {
+                worker.offer(event);
+            }
+        } finally {
+            IN_LOG_CALL.set(false);
+        }
+    }
+
+    void updateConfig(LoggerConfig newConfig, Duration retireDrainDeadline) {
+        Objects.requireNonNull(newConfig, "newConfig");
+        Objects.requireNonNull(retireDrainDeadline, "retireDrainDeadline");
+        List<SinkWorker> retired = new ArrayList<>();
+        synchronized (lifecycleLock) {
+            if (lifecycle != LifecycleState.RUNNING) {
+                throw new IllegalStateException("Cannot update config while shutting down");
+            }
+            LoggerConfig oldConfig = configRef.getAndSet(newConfig);
+            Set<SinkWorker> kept = Collections.newSetFromMap(new IdentityHashMap<>());
+            kept.addAll(newConfig.workers());
+            for (SinkWorker w : oldConfig.workers()) {
+                if (!kept.contains(w)) retired.add(w);
             }
         }
-        if (!anyAccepts) return; // Fast-path exit before allocating LogEvent or running processors
-
-        LogEvent event = new LogEvent(sequenceGenerator.getAndIncrement(), level, loggerName, message);
-        for (LogProcessor step : chain) {
-            if (!step.process(event)) return; // short-circuited — e.g. suppressed duplicate
-        }
-        LogRecord record = new LogRecord(event.sequence, event.level, event.formattedText);
-        for (AsyncAppenderWrapper appender : appenders) {
-            appender.offer(record);
+        if (!retired.isEmpty()) {
+            retirementExecutor.execute(() -> drainWorkers(retired, retireDrainDeadline));
         }
     }
 
-    void shutdownAll() {
-        for (AsyncAppenderWrapper appender : appenders) appender.shutdown();
+    boolean shutdown(Duration deadline) {
+        Objects.requireNonNull(deadline, "deadline");
+        List<SinkWorker> toDrain;
+        synchronized (lifecycleLock) {
+            if (lifecycle != LifecycleState.RUNNING) {
+                return lifecycle == LifecycleState.STOPPED;
+            }
+            lifecycle = LifecycleState.DRAINING;
+            toDrain = configRef.get().workers();
+        }
+        long startNanos = System.nanoTime();
+        boolean clean = drainWorkers(toDrain, deadline);
+        retirementExecutor.shutdown();
+        long elapsed = System.nanoTime() - startNanos;
+        long remainingNanos = Math.max(0L, deadline.toNanos() - elapsed);
+        try {
+            if (!retirementExecutor.awaitTermination(remainingNanos, TimeUnit.NANOSECONDS)) {
+                clean = false;
+                retirementExecutor.shutdownNow();
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            clean = false;
+            retirementExecutor.shutdownNow();
+        }
+        lifecycle = LifecycleState.STOPPED;
+        return clean;
     }
+
+    private static boolean drainWorkers(List<SinkWorker> workers, Duration deadline) {
+        for (SinkWorker w : workers) w.initiateDrain();
+        long deadlineNanos = System.nanoTime() + Math.max(0L, deadline.toNanos());
+        boolean allClean = true;
+        for (SinkWorker w : workers) {
+            long remaining = deadlineNanos - System.nanoTime();
+            try {
+                if (!w.awaitTermination(remaining)) {
+                    allClean = false;
+                    w.forceInterrupt();
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                allClean = false;
+                w.forceInterrupt();
+            }
+        }
+        return allClean;
+    }
+
+    LifecycleState lifecycleState() { return lifecycle; }
 }
-
-// Thin per-name handle, mirroring SLF4J/Log4j's Logger-vs-LogManager split.
-// Deliberately has NO per-logger configuration (no per-package levels, no
-// hierarchy) — that's real scope in a production framework, and calling it out
-// as explicitly out-of-scope is more honest than half-building it.
 
 final class Logger {
     private final String name;
     private final LogManager manager;
-    Logger(String name, LogManager manager) { this.name = name; this.manager = manager; }
-    void debug(String msg) { manager.dispatch(LogLevel.DEBUG, name, msg); }
-    void info(String msg)  { manager.dispatch(LogLevel.INFO, name, msg); }
-    void error(String msg) { manager.dispatch(LogLevel.ERROR, name, msg); }
+
+    Logger(String name, LogManager manager) {
+        this.name = Objects.requireNonNull(name, "name");
+        this.manager = Objects.requireNonNull(manager, "manager");
+    }
+
+    String name() { return name; }
+    boolean isEnabled(LogLevel level) { return manager.isEnabled(name, level); }
+
+    void trace(String msg) { manager.log(name, LogLevel.TRACE, () -> msg, null); }
+    void trace(Supplier<String> msg) { manager.log(name, LogLevel.TRACE, msg, null); }
+    void debug(String msg) { manager.log(name, LogLevel.DEBUG, () -> msg, null); }
+    void debug(Supplier<String> msg) { manager.log(name, LogLevel.DEBUG, msg, null); }
+    void info(String msg)  { manager.log(name, LogLevel.INFO, () -> msg, null); }
+    void info(Supplier<String> msg)  { manager.log(name, LogLevel.INFO, msg, null); }
+    void warn(String msg)  { manager.log(name, LogLevel.WARN, () -> msg, null); }
+    void warn(Supplier<String> msg)  { manager.log(name, LogLevel.WARN, msg, null); }
+    void error(String msg) { manager.log(name, LogLevel.ERROR, () -> msg, null); }
+    void error(Supplier<String> msg) { manager.log(name, LogLevel.ERROR, msg, null); }
+    void error(String msg, Throwable t) { manager.log(name, LogLevel.ERROR, () -> msg, t); }
+    void fatal(String msg) { manager.log(name, LogLevel.FATAL, () -> msg, null); }
+    void fatal(String msg, Throwable t) { manager.log(name, LogLevel.FATAL, () -> msg, t); }
 }

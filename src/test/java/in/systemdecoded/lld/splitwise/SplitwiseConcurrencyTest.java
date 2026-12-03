@@ -21,7 +21,7 @@ class SplitwiseConcurrencyTest {
         User bob = new User("u2", "Bob");
         User carol = new User("u3", "Carol");
         List<User> members = List.of(alice, bob, carol);
-        Group group = new Group("Trip");
+        Group group = new Group("g1", "Trip");
         members.forEach(u -> group.add(new Individual(u)));
         EqualSplitStrategy equalSplit = new EqualSplitStrategy();
         Ledger ledger = new Ledger();

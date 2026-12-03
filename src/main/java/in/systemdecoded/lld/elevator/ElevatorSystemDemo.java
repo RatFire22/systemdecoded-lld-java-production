@@ -1,476 +1,971 @@
 package in.systemdecoded.lld.elevator;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.NavigableSet;
-import java.util.TreeSet;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 enum Direction { UP, DOWN, IDLE }
 
-// The thread-safe core of this problem. Hall calls (any thread), cabin calls (any
-// thread), and the car's own movement loop (one dedicated thread) all touch this.
-// Every method is synchronized on the SAME monitor because the operations are
-// compound — "check the current direction's bucket, and if empty, switch and
-// check the other one" is one logical step, not something safe to build out of
-// individually-thread-safe pieces. See the article for what goes wrong otherwise.
-class StopManager {
-    private final NavigableSet<Integer> upStops = new TreeSet<>();
-    private final NavigableSet<Integer> downStops = new TreeSet<>();
+enum ElevatorState { IDLE, MOVING_UP, MOVING_DOWN, DOORS_OPEN, OVERLOADED, MAINTENANCE }
 
-    // Both hall calls and cabin calls bucket by POSITION relative to the car's
-    // floor at the moment of the call — that's the only thing that determines
-    // whether continuing in a given direction will actually reach it. (An
-    // earlier version of this bucketed hall calls by their REQUESTED direction
-    // instead, which is a real bug: a down-hall-call at a floor the car hasn't
-    // reached yet would get queued into the down-sweep even when that floor is
-    // numerically ABOVE the car, which requires heading UP to reach at all. See
-    // the article for how this was caught and the refinement it deliberately
-    // scopes out.)
-    public synchronized void addStop(int floor, int currentFloor) {
-        if (floor > currentFloor) {
-            upStops.add(floor);
-        } else if (floor < currentFloor) {
-            downStops.add(floor);
+enum DoorState { CLOSED, OPEN }
+
+record HallCall(int floor, Direction direction) {
+    HallCall {
+        if (direction == null || direction == Direction.IDLE) {
+            throw new IllegalArgumentException("Hall call direction must be UP or DOWN");
         }
-        // floor == currentFloor: already there, no-op
+    }
+}
+
+record CarSnapshot(
+        String carId,
+        long stateEpoch,
+        int currentFloor,
+        Direction direction,
+        ElevatorState state,
+        DoorState doorState,
+        int currentLoadKg,
+        int maxLoadKg,
+        int pendingStopCount,
+        int minFloor,
+        int maxFloor) {
+
+    public boolean canServeFloor(int floor) {
+        return floor >= minFloor && floor <= maxFloor;
     }
 
-    public synchronized boolean hasStops() {
-        return !upStops.isEmpty() || !downStops.isEmpty();
-    }
-
-    public synchronized boolean consumeIfPresent(int floor) {
-        return upStops.remove(floor) | downStops.remove(floor);
-    }
-
-    // The whole LOOK decision as ONE atomic step: given where the car is and
-    // which way it's currently headed, decide the next floor to visit and what
-    // direction results. Never partially decide and let another thread interleave.
-    public synchronized StopResult pollNext(int currentFloor, Direction currentDirection) {
-        if (currentDirection == Direction.IDLE) {
-            Integer nearestUp = upStops.ceiling(currentFloor);
-            Integer nearestDown = downStops.floor(currentFloor);
-            if (nearestUp == null && nearestDown == null) {
-                nearestUp = upStops.isEmpty() ? null : upStops.first();
-                nearestDown = downStops.isEmpty() ? null : downStops.last();
-            }
-            if (nearestUp == null && nearestDown == null) {
-                return null;
-            }
-            int chosen = (nearestDown == null ||
-                    (nearestUp != null && Math.abs(nearestUp - currentFloor) <= Math.abs(nearestDown - currentFloor)))
-                    ? nearestUp : nearestDown;
-            upStops.remove(chosen);
-            downStops.remove(chosen);
-            Direction nextDir = Integer.compare(chosen, currentFloor) >= 0 ? Direction.UP : Direction.DOWN;
-            return new StopResult(chosen, nextDir);
-        }
-
-        if (currentDirection != Direction.DOWN) {
-            Integer next = upStops.ceiling(currentFloor + 1);
-            if (next == null && !upStops.isEmpty()) {
-                next = upStops.first();
-            }
-            if (next != null) {
-                upStops.remove(next);
-                Direction nextDir = Integer.compare(next, currentFloor) >= 0 ? Direction.UP : Direction.DOWN;
-                return new StopResult(next, nextDir);
-            }
-        }
-        if (currentDirection != Direction.UP) {
-            Integer next = downStops.floor(currentFloor - 1);
-            if (next == null && !downStops.isEmpty()) {
-                next = downStops.last();
-            }
-            if (next != null) {
-                downStops.remove(next);
-                Direction nextDir = Integer.compare(next, currentFloor) >= 0 ? Direction.UP : Direction.DOWN;
-                return new StopResult(next, nextDir);
-            }
-        }
-        if (currentDirection == Direction.DOWN && !upStops.isEmpty()) {
-            int next = upStops.pollFirst();
-            Direction nextDir = Integer.compare(next, currentFloor) >= 0 ? Direction.UP : Direction.DOWN;
-            return new StopResult(next, nextDir);
-        }
-        if (currentDirection == Direction.UP && !downStops.isEmpty()) {
-            int next = downStops.pollLast();
-            Direction nextDir = Integer.compare(next, currentFloor) >= 0 ? Direction.UP : Direction.DOWN;
-            return new StopResult(next, nextDir);
-        }
-        return null;
-    }
-
-    public static class StopResult {
-        public final int floor;
-        public final Direction newDirection;
-        public StopResult(int floor, Direction newDirection) {
-            this.floor = floor;
-            this.newDirection = newDirection;
-        }
+    public boolean isAvailableForPickup() {
+        return state != ElevatorState.MAINTENANCE
+                && state != ElevatorState.OVERLOADED
+                && currentLoadKg < maxLoadKg;
     }
 }
 
 interface CarObserver {
-    void onArrival(ElevatorCar car, int floor);
-    void onStateChanged(ElevatorCar car, CarState oldState, CarState newState);
+    default void onFloorChanged(String carId, int floor, Direction direction) {}
+    default void onStateChanged(String carId, ElevatorState oldState, ElevatorState newState) {}
+    default void onDoorStateChanged(String carId, DoorState doorState) {}
+    default void onCallServed(String carId, int floor, Set<HallCall> servedCalls) {}
+}
+
+final class DirectionAwareLookQueue {
+    private final NavigableSet<Integer> upStops = new TreeSet<>();
+    private final NavigableSet<Integer> downStops = new TreeSet<>();
+    private final NavigableSet<Integer> deferredUp = new TreeSet<>();
+    private final NavigableSet<Integer> deferredDown = new TreeSet<>();
+
+    private final Set<Integer> cabinStops = new HashSet<>();
+    private final Set<HallCall> assignedHallCalls = new HashSet<>();
+
+    public record ServedResult(Set<HallCall> servedCalls, Direction nextDirection) {}
+
+    public void addCabinStop(int target, int cur, Direction dir, boolean doorsOpen) {
+        if (target == cur && doorsOpen) {
+            return;
+        }
+        cabinStops.add(target);
+        if (target > cur) {
+            upStops.add(target);
+        } else if (target < cur) {
+            downStops.add(target);
+        } else if (dir == Direction.DOWN) {
+            downStops.add(target);
+        } else {
+            upStops.add(target);
+        }
+    }
+
+    public void addHallCall(HallCall call, int cur, Direction dir, boolean doorsOpen) {
+        assignedHallCalls.add(call);
+        if (call.direction() == Direction.UP) {
+            boolean behindUpSweep = dir == Direction.UP
+                    && (call.floor() < cur || (call.floor() == cur && !doorsOpen));
+            if (behindUpSweep) {
+                deferredUp.add(call.floor());
+            } else {
+                upStops.add(call.floor());
+            }
+        } else {
+            boolean behindDownSweep = dir == Direction.DOWN
+                    && (call.floor() > cur || (call.floor() == cur && !doorsOpen));
+            if (behindDownSweep) {
+                deferredDown.add(call.floor());
+            } else {
+                downStops.add(call.floor());
+            }
+        }
+    }
+
+    public Set<HallCall> releaseAllAssignedHallCalls() {
+        Set<HallCall> released = Set.copyOf(assignedHallCalls);
+        assignedHallCalls.clear();
+        upStops.retainAll(cabinStops);
+        downStops.retainAll(cabinStops);
+        deferredUp.clear();
+        deferredDown.clear();
+        return released;
+    }
+
+    public boolean shouldStopAt(int floor, Direction travel, boolean isFull) {
+        if (cabinStops.contains(floor)) {
+            return true;
+        }
+        if (isFull) {
+            return false;
+        }
+        if (travel == Direction.UP) {
+            if (assignedHallCalls.contains(new HallCall(floor, Direction.UP))) {
+                return true;
+            }
+            return !hasWorkAbove(floor) && assignedHallCalls.contains(new HallCall(floor, Direction.DOWN));
+        }
+        if (travel == Direction.DOWN) {
+            if (assignedHallCalls.contains(new HallCall(floor, Direction.DOWN))) {
+                return true;
+            }
+            return !hasWorkBelow(floor) && assignedHallCalls.contains(new HallCall(floor, Direction.UP));
+        }
+        return assignedHallCalls.contains(new HallCall(floor, Direction.UP))
+                || assignedHallCalls.contains(new HallCall(floor, Direction.DOWN));
+    }
+
+    public ServedResult serveFloor(int floor, Direction arrivalDir, boolean isFull) {
+        cabinStops.remove(floor);
+        Direction boardingDir = resolveBoardingDirection(floor, arrivalDir);
+        Set<HallCall> servedCalls = new HashSet<>();
+
+        if (!isFull) {
+            if (boardingDir == Direction.UP || boardingDir == Direction.IDLE) {
+                HallCall up = new HallCall(floor, Direction.UP);
+                if (assignedHallCalls.remove(up)) {
+                    servedCalls.add(up);
+                }
+            }
+            if (boardingDir == Direction.DOWN || boardingDir == Direction.IDLE) {
+                HallCall dn = new HallCall(floor, Direction.DOWN);
+                if (assignedHallCalls.remove(dn)) {
+                    servedCalls.add(dn);
+                }
+            }
+        }
+
+        if (!assignedHallCalls.contains(new HallCall(floor, Direction.UP)) && !cabinStops.contains(floor)) {
+            upStops.remove(floor);
+        }
+        if (!assignedHallCalls.contains(new HallCall(floor, Direction.DOWN)) && !cabinStops.contains(floor)) {
+            downStops.remove(floor);
+        }
+
+        Direction nextDir = computeNextDirection(floor, boardingDir);
+        return new ServedResult(Set.copyOf(servedCalls), nextDir);
+    }
+
+    public Direction computeNextDirection(int cur, Direction dir) {
+        if (isEmpty()) {
+            return Direction.IDLE;
+        }
+        if (dir == Direction.UP || dir == Direction.IDLE) {
+            if (hasWorkAbove(cur)) return Direction.UP;
+            promoteDeferred();
+            if (hasWorkBelow(cur)) return Direction.DOWN;
+            if (hasWorkAbove(cur)) return Direction.UP;
+        } else {
+            if (hasWorkBelow(cur)) return Direction.DOWN;
+            promoteDeferred();
+            if (hasWorkAbove(cur)) return Direction.UP;
+            if (hasWorkBelow(cur)) return Direction.DOWN;
+        }
+        return Direction.IDLE;
+    }
+
+    public boolean isEmpty() {
+        return upStops.isEmpty() && downStops.isEmpty()
+                && deferredUp.isEmpty() && deferredDown.isEmpty();
+    }
+
+    public boolean hasCabinStops() {
+        return !cabinStops.isEmpty();
+    }
+
+    public int totalPendingStops() {
+        return cabinStops.size() + assignedHallCalls.size();
+    }
+
+    public List<Integer> upStopsSnapshot() { return List.copyOf(upStops); }
+    public List<Integer> downStopsSnapshot() { return List.copyOf(downStops.descendingSet()); }
+
+    private Direction resolveBoardingDirection(int floor, Direction arrivalDir) {
+        HallCall upHere = new HallCall(floor, Direction.UP);
+        HallCall downHere = new HallCall(floor, Direction.DOWN);
+
+        if (arrivalDir == Direction.UP) {
+            if (hasWorkAbove(floor) || assignedHallCalls.contains(upHere)) return Direction.UP;
+            if (hasWorkBelow(floor) || assignedHallCalls.contains(downHere)) return Direction.DOWN;
+            return Direction.IDLE;
+        }
+        if (arrivalDir == Direction.DOWN) {
+            if (hasWorkBelow(floor) || assignedHallCalls.contains(downHere)) return Direction.DOWN;
+            if (hasWorkAbove(floor) || assignedHallCalls.contains(upHere)) return Direction.UP;
+            return Direction.IDLE;
+        }
+        if (hasWorkAbove(floor) && assignedHallCalls.contains(upHere)) return Direction.UP;
+        if (hasWorkBelow(floor) && assignedHallCalls.contains(downHere)) return Direction.DOWN;
+        if (assignedHallCalls.contains(upHere)) return Direction.UP;
+        if (assignedHallCalls.contains(downHere)) return Direction.DOWN;
+        return Direction.IDLE;
+    }
+
+    private boolean hasWorkAbove(int floor) {
+        return upStops.higher(floor) != null || downStops.higher(floor) != null;
+    }
+
+    private boolean hasWorkBelow(int floor) {
+        return downStops.lower(floor) != null || upStops.lower(floor) != null;
+    }
+
+    private void promoteDeferred() {
+        upStops.addAll(deferredUp);
+        deferredUp.clear();
+        downStops.addAll(deferredDown);
+        deferredDown.clear();
+    }
 }
 
 interface CarState {
-    void addStop(ElevatorCar car, int floor);
-    void requestMaintenance(ElevatorCar car);
-    void resumeService(ElevatorCar car);
-    String name();
+    ElevatorState status();
+    boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch);
+    boolean pressCabinButton(ElevatorCar car, int targetFloor);
+    Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg);
+    Set<HallCall> requestMaintenance(ElevatorCar car);
+    boolean resumeService(ElevatorCar car);
+    Set<HallCall> step(ElevatorCar car);
 }
 
-class IdleState implements CarState {
-    @Override
-    public void addStop(ElevatorCar car, int floor) {
-        car.enqueueStop(floor);
-        car.wakeMovementLoop();
-    }
+final class IdleState implements CarState {
+    @Override public ElevatorState status() { return ElevatorState.IDLE; }
 
     @Override
-    public void requestMaintenance(ElevatorCar car) {
-        car.setState(new MaintenanceState()); // safe to transition immediately — car is stationary and idle
-    }
-
-    @Override
-    public void resumeService(ElevatorCar car) {
-        // already in service
+    public boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch) {
+        if (!car.validateCallAndEpoch(call, expectedEpoch)) return false;
+        car.enqueueHallCall(call);
+        car.recomputeDirectionAndTransitionFromIdle();
+        car.publishSnapshot();
+        return true;
     }
 
     @Override
-    public String name() { return "IDLE"; }
-}
-
-class MovingState implements CarState {
-    @Override
-    public void addStop(ElevatorCar car, int floor) {
-        car.enqueueStop(floor);
-        car.wakeMovementLoop();
+    public boolean pressCabinButton(ElevatorCar car, int targetFloor) {
+        if (!car.canAcceptFloor(targetFloor)) return false;
+        car.enqueueCabinStop(targetFloor);
+        car.recomputeDirectionAndTransitionFromIdle();
+        car.publishSnapshot();
+        return true;
     }
 
     @Override
-    public void requestMaintenance(ElevatorCar car) {
-        // Can't halt mid-move — flag it, and the movement loop checks this flag
-        // at the next safe point (right after arriving at a floor) rather than
-        // stopping between floors.
-        car.flagMaintenanceRequested();
+    public Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg) {
+        return car.applyLoadChangeWhileStationary(newLoadKg);
     }
 
     @Override
-    public void resumeService(ElevatorCar car) {
-        // already in service
+    public Set<HallCall> requestMaintenance(ElevatorCar car) {
+        Set<HallCall> released = car.releaseHallCalls();
+        car.transitionTo(ElevatorCar.MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+        car.publishSnapshot();
+        return released;
     }
+
+    @Override public boolean resumeService(ElevatorCar car) { return false; }
 
     @Override
-    public String name() { return "MOVING"; }
-}
-
-class MaintenanceState implements CarState {
-    @Override
-    public void addStop(ElevatorCar car, int floor) {
-        throw new IllegalStateException("Car is in maintenance, not accepting calls");
-    }
-
-    @Override
-    public void requestMaintenance(ElevatorCar car) {
-        // already there
-    }
-
-    @Override
-    public void resumeService(ElevatorCar car) {
-        car.setState(new IdleState());
-        car.wakeMovementLoop();
-    }
-
-    @Override
-    public String name() { return "MAINTENANCE"; }
-}
-
-interface IdleParkingStrategy {
-    Integer parkingFloorFor(ElevatorCar car, int lobbyFloor);
-}
-
-class ReturnToLobbyPolicy implements IdleParkingStrategy {
-    @Override
-    public Integer parkingFloorFor(ElevatorCar car, int lobbyFloor) {
-        return car.getCurrentFloor() == lobbyFloor ? null : lobbyFloor;
-    }
-}
-
-class ElevatorCar {
-    private final int id;
-    private final StopManager stopManager = new StopManager();
-    private final List<CarObserver> observers = new CopyOnWriteArrayList<>();
-    private final IdleParkingStrategy parkingStrategy;
-    private final int lobbyFloor;
-    private final long msPerFloor;
-
-    private volatile int currentFloor;
-    private volatile Direction direction = Direction.IDLE;
-    private volatile CarState state = new IdleState();
-    private volatile boolean maintenanceRequested = false;
-    private volatile boolean running = true;
-
-    private final Object wakeLock = new Object();
-    private Thread movementThread;
-
-    public ElevatorCar(int id, int startFloor, int lobbyFloor, IdleParkingStrategy parkingStrategy, long msPerFloor) {
-        this.id = id;
-        this.currentFloor = startFloor;
-        this.lobbyFloor = lobbyFloor;
-        this.parkingStrategy = parkingStrategy;
-        this.msPerFloor = msPerFloor;
-    }
-
-    public void start() {
-        movementThread = new Thread(this::runLoop, "car-" + id);
-        movementThread.setDaemon(true);
-        movementThread.start();
-    }
-
-    public void stop() {
-        running = false;
-        wakeMovementLoop();
-    }
-
-    public void attach(CarObserver o) { observers.add(o); }
-
-    public int getId() { return id; }
-    public int getCurrentFloor() { return currentFloor; }
-    public Direction getDirection() { return direction; }
-    public CarState getState() { return state; }
-    public boolean hasStops() { return stopManager.hasStops(); }
-
-    public void addHallCall(int floor, Direction requestedDirection) {
-        // requestedDirection is accepted (a real hall panel does have up/down
-        // buttons) but does not affect scheduling here — see StopManager's
-        // comment and the article for the refinement this scopes out.
-        state.addStop(this, floor);
-    }
-
-    public void addCabinCall(int floor) {
-        state.addStop(this, floor);
-    }
-
-    public void requestMaintenance() { state.requestMaintenance(this); }
-    public void resumeService() { state.resumeService(this); }
-
-    // ---- package-private hooks called by CarState implementations ----
-
-    void enqueueStop(int floor) {
-        stopManager.addStop(floor, currentFloor);
-    }
-
-    void wakeMovementLoop() {
-        synchronized (wakeLock) {
-            wakeLock.notifyAll();
+    public Set<HallCall> step(ElevatorCar car) {
+        if (car.shouldStopAtCurrent()) {
+            return car.openDoorsAndServe();
         }
+        car.recomputeDirectionAndTransitionFromIdle();
+        if (car.state() instanceof MovingState) {
+            return car.moveOneFloorAndCheckStop();
+        }
+        return Set.of();
+    }
+}
+
+final class MovingState implements CarState {
+    private final ElevatorState status;
+
+    MovingState(ElevatorState status) {
+        this.status = status;
+    }
+
+    @Override public ElevatorState status() { return status; }
+
+    @Override
+    public boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch) {
+        if (car.isMaintenanceRequested()) return false;
+        if (!car.validateCallAndEpoch(call, expectedEpoch)) return false;
+        car.enqueueHallCall(call);
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override
+    public boolean pressCabinButton(ElevatorCar car, int targetFloor) {
+        if (car.isMaintenanceRequested() || !car.canAcceptFloor(targetFloor)) return false;
+        car.enqueueCabinStop(targetFloor);
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override
+    public Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg) {
+        return car.applyLoadChangeWhileMoving(newLoadKg);
+    }
+
+    @Override
+    public Set<HallCall> requestMaintenance(ElevatorCar car) {
+        car.flagMaintenanceRequested();
+        Set<HallCall> released = car.releaseHallCalls();
+        car.publishSnapshot();
+        return released;
+    }
+
+    @Override public boolean resumeService(ElevatorCar car) { return false; }
+
+    @Override
+    public Set<HallCall> step(ElevatorCar car) {
+        if (car.shouldStopAtCurrent()) {
+            return car.openDoorsAndServe();
+        }
+        if (car.recomputeMovingOrPark()) {
+            return car.moveOneFloorAndCheckStop();
+        }
+        return Set.of();
+    }
+}
+
+final class DoorsOpenState implements CarState {
+    @Override public ElevatorState status() { return ElevatorState.DOORS_OPEN; }
+
+    @Override
+    public boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch) {
+        if (car.isMaintenanceRequested()) return false;
+        if (!car.validateCallAndEpoch(call, expectedEpoch)) return false;
+        car.enqueueHallCall(call);
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override
+    public boolean pressCabinButton(ElevatorCar car, int targetFloor) {
+        if (car.isMaintenanceRequested() || !car.canAcceptFloor(targetFloor)) return false;
+        car.enqueueCabinStop(targetFloor);
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override
+    public Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg) {
+        return car.applyLoadChangeWhileStationary(newLoadKg);
+    }
+
+    @Override
+    public Set<HallCall> requestMaintenance(ElevatorCar car) {
+        Set<HallCall> released = car.releaseHallCalls();
+        if (car.hasCabinStops()) {
+            car.flagMaintenanceRequested();
+        } else {
+            car.transitionTo(ElevatorCar.MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+        }
+        car.publishSnapshot();
+        return released;
+    }
+
+    @Override public boolean resumeService(ElevatorCar car) { return false; }
+
+    @Override
+    public Set<HallCall> step(ElevatorCar car) {
+        if (car.isOverloaded()) {
+            Set<HallCall> released = car.releaseHallCalls();
+            car.transitionTo(ElevatorCar.OVERLOADED_STATE, car.direction(), DoorState.OPEN);
+            car.publishSnapshot();
+            return released;
+        }
+        if (car.shouldStopAtCurrent()) {
+            return car.openDoorsAndServe();
+        }
+        return car.closeDoorsAndAdvanceState();
+    }
+}
+
+final class OverloadedState implements CarState {
+    @Override public ElevatorState status() { return ElevatorState.OVERLOADED; }
+
+    @Override public boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch) { return false; }
+
+    @Override
+    public boolean pressCabinButton(ElevatorCar car, int targetFloor) {
+        if (car.isMaintenanceRequested() || !car.canAcceptFloor(targetFloor)) return false;
+        car.enqueueCabinStop(targetFloor);
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override
+    public Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg) {
+        return car.applyLoadChangeWhileStationary(newLoadKg);
+    }
+
+    @Override
+    public Set<HallCall> requestMaintenance(ElevatorCar car) {
+        Set<HallCall> released = car.releaseHallCalls();
+        DoorState safeDoor = car.isOverloaded() ? DoorState.OPEN : DoorState.CLOSED;
+        car.transitionTo(ElevatorCar.MAINTENANCE_STATE, Direction.IDLE, safeDoor);
+        car.publishSnapshot();
+        return released;
+    }
+
+    @Override public boolean resumeService(ElevatorCar car) { return false; }
+
+    @Override
+    public Set<HallCall> step(ElevatorCar car) {
+        return Set.of(); // Safety interlock: never close doors or move while overloaded
+    }
+}
+
+final class MaintenanceState implements CarState {
+    @Override public ElevatorState status() { return ElevatorState.MAINTENANCE; }
+
+    @Override public boolean acceptHallCall(ElevatorCar car, HallCall call, long expectedEpoch) { return false; }
+
+    @Override public boolean pressCabinButton(ElevatorCar car, int targetFloor) { return false; }
+
+    @Override
+    public Set<HallCall> updateLoadKg(ElevatorCar car, int newLoadKg) {
+        car.setLoadKgDirectly(newLoadKg);
+        car.publishSnapshot();
+        return Set.of();
+    }
+
+    @Override public Set<HallCall> requestMaintenance(ElevatorCar car) { return Set.of(); }
+
+    @Override
+    public boolean resumeService(ElevatorCar car) {
+        car.clearMaintenanceFlag();
+        if (car.isOverloaded()) {
+            car.transitionTo(ElevatorCar.OVERLOADED_STATE, Direction.IDLE, DoorState.OPEN);
+        } else {
+            car.transitionTo(ElevatorCar.IDLE_STATE, Direction.IDLE, DoorState.CLOSED);
+        }
+        car.publishSnapshot();
+        return true;
+    }
+
+    @Override public Set<HallCall> step(ElevatorCar car) { return Set.of(); }
+}
+
+final class ElevatorCar {
+    static final CarState IDLE_STATE = new IdleState();
+    static final CarState MOVING_UP_STATE = new MovingState(ElevatorState.MOVING_UP);
+    static final CarState MOVING_DOWN_STATE = new MovingState(ElevatorState.MOVING_DOWN);
+    static final CarState DOORS_OPEN_STATE = new DoorsOpenState();
+    static final CarState OVERLOADED_STATE = new OverloadedState();
+    static final CarState MAINTENANCE_STATE = new MaintenanceState();
+
+    private final String carId;
+    private final int minFloor;
+    private final int maxFloor;
+    private final int maxLoadKg;
+    private final ReentrantLock lock = new ReentrantLock();
+    private final DirectionAwareLookQueue queue = new DirectionAwareLookQueue();
+    private final List<CarObserver> observers = new CopyOnWriteArrayList<>();
+
+    private long stateEpoch = 0L;
+    private int currentFloor;
+    private Direction direction = Direction.IDLE;
+    private CarState state = IDLE_STATE;
+    private DoorState doorState = DoorState.CLOSED;
+    private int currentLoadKg = 0;
+    private boolean maintenanceRequested = false;
+
+    private volatile CarSnapshot snapshot;
+
+    public ElevatorCar(String carId, int minFloor, int maxFloor, int startFloor, int maxLoadKg) {
+        if (carId == null || carId.isBlank()) throw new IllegalArgumentException("carId must not be blank");
+        if (minFloor >= maxFloor) throw new IllegalArgumentException("minFloor must be < maxFloor");
+        if (startFloor < minFloor || startFloor > maxFloor) throw new IllegalArgumentException("startFloor out of bounds");
+        if (maxLoadKg <= 0) throw new IllegalArgumentException("maxLoadKg must be positive");
+        this.carId = carId;
+        this.minFloor = minFloor;
+        this.maxFloor = maxFloor;
+        this.currentFloor = startFloor;
+        this.maxLoadKg = maxLoadKg;
+        this.snapshot = buildSnapshot();
+    }
+
+    public void attach(CarObserver observer) {
+        if (observer != null) observers.add(observer);
+    }
+
+    public CarSnapshot snapshot() { return snapshot; }
+
+    public List<Integer> upStopsSnapshot() {
+        lock.lock();
+        try { return queue.upStopsSnapshot(); } finally { lock.unlock(); }
+    }
+
+    public List<Integer> downStopsSnapshot() {
+        lock.lock();
+        try { return queue.downStopsSnapshot(); } finally { lock.unlock(); }
+    }
+
+    public boolean tryAcceptHallCall(HallCall call, long expectedEpoch) {
+        lock.lock();
+        try { return state.acceptHallCall(this, call, expectedEpoch); } finally { lock.unlock(); }
+    }
+
+    public boolean pressCabinButton(int targetFloor) {
+        lock.lock();
+        try {
+            if (!canAcceptFloor(targetFloor)) {
+                throw new IllegalArgumentException("Floor " + targetFloor + " out of range [" + minFloor + ", " + maxFloor + "]");
+            }
+            return state.pressCabinButton(this, targetFloor);
+        } finally { lock.unlock(); }
+    }
+
+    public Set<HallCall> updateLoadKg(int newLoadKg) {
+        lock.lock();
+        try { return state.updateLoadKg(this, newLoadKg); } finally { lock.unlock(); }
+    }
+
+    public Set<HallCall> requestMaintenance() {
+        lock.lock();
+        try { return state.requestMaintenance(this); } finally { lock.unlock(); }
+    }
+
+    public boolean resumeService() {
+        lock.lock();
+        try { return state.resumeService(this); } finally { lock.unlock(); }
+    }
+
+    public Set<HallCall> advanceOneStep() {
+        lock.lock();
+        try { return state.step(this); } finally { lock.unlock(); }
+    }
+
+    // ---- package-private state hooks (always invoked under this.lock) ----
+
+    CarState state() { return state; }
+    Direction direction() { return direction; }
+    boolean isMaintenanceRequested() { return maintenanceRequested; }
+    boolean isOverloaded() { return currentLoadKg > maxLoadKg; }
+    boolean hasCabinStops() { return queue.hasCabinStops(); }
+    boolean canAcceptFloor(int floor) { return floor >= minFloor && floor <= maxFloor; }
+
+    boolean validateCallAndEpoch(HallCall call, long expectedEpoch) {
+        if (currentLoadKg >= maxLoadKg) return false;
+        if (!canAcceptFloor(call.floor())) return false;
+        if (stateEpoch != expectedEpoch) {
+            boolean missedUp = direction == Direction.UP && call.direction() == Direction.UP
+                    && (call.floor() < currentFloor || (call.floor() == currentFloor && doorState == DoorState.CLOSED));
+            boolean missedDown = direction == Direction.DOWN && call.direction() == Direction.DOWN
+                    && (call.floor() > currentFloor || (call.floor() == currentFloor && doorState == DoorState.CLOSED));
+            if (missedUp || missedDown) return false;
+        }
+        return true;
+    }
+
+    void enqueueHallCall(HallCall call) {
+        queue.addHallCall(call, currentFloor, direction, doorState == DoorState.OPEN);
+    }
+
+    void enqueueCabinStop(int targetFloor) {
+        queue.addCabinStop(targetFloor, currentFloor, direction, doorState == DoorState.OPEN);
     }
 
     void flagMaintenanceRequested() { maintenanceRequested = true; }
+    void clearMaintenanceFlag() { maintenanceRequested = false; }
+    void setLoadKgDirectly(int newLoadKg) { currentLoadKg = Math.max(0, newLoadKg); }
 
-    void setState(CarState newState) {
-        CarState old;
-        synchronized (wakeLock) {
-            old = state;
-            state = newState;
-        }
-        for (CarObserver o : observers) {
-            try {
-                o.onStateChanged(this, old, newState);
-            } catch (Throwable ignored) {
-                // Never let a faulty observer kill the car movement thread
-            }
+    Set<HallCall> releaseHallCalls() {
+        return queue.releaseAllAssignedHallCalls();
+    }
+
+    boolean shouldStopAtCurrent() {
+        return queue.shouldStopAt(currentFloor, direction, currentLoadKg >= maxLoadKg);
+    }
+
+    void recomputeDirectionAndTransitionFromIdle() {
+        Direction next = queue.computeNextDirection(currentFloor, direction);
+        if (next == Direction.UP) {
+            transitionTo(MOVING_UP_STATE, Direction.UP, DoorState.CLOSED);
+        } else if (next == Direction.DOWN) {
+            transitionTo(MOVING_DOWN_STATE, Direction.DOWN, DoorState.CLOSED);
+        } else {
+            direction = Direction.IDLE;
         }
     }
 
-    // ---- the movement loop: the ONE thread that owns currentFloor/direction ----
-
-    private void runLoop() {
-        while (running) {
+    boolean recomputeMovingOrPark() {
+        if (isOverloaded() && queue.isEmpty()) {
+            transitionTo(OVERLOADED_STATE, Direction.IDLE, DoorState.OPEN);
+            publishSnapshot();
+            return false;
+        }
+        Direction next = queue.computeNextDirection(currentFloor, direction);
+        if (next == Direction.IDLE) {
             if (maintenanceRequested) {
                 maintenanceRequested = false;
-                setState(new MaintenanceState());
+                transitionTo(MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+            } else if (isOverloaded()) {
+                transitionTo(OVERLOADED_STATE, Direction.IDLE, DoorState.OPEN);
+            } else {
+                transitionTo(IDLE_STATE, Direction.IDLE, DoorState.CLOSED);
             }
+            publishSnapshot();
+            return false;
+        }
+        CarState targetState = (next == Direction.UP) ? MOVING_UP_STATE : MOVING_DOWN_STATE;
+        transitionTo(targetState, next, DoorState.CLOSED);
+        return true;
+    }
 
-            if (state instanceof MaintenanceState) {
-                waitOnLock();
-                continue;
-            }
+    Set<HallCall> moveOneFloorAndCheckStop() {
+        if (doorState != DoorState.CLOSED) {
+            throw new IllegalStateException("Safety interlock violation: attempted motion with open doors");
+        }
+        currentFloor += (direction == Direction.UP) ? 1 : -1;
+        notifyFloorChanged();
+        if (shouldStopAtCurrent()) {
+            return openDoorsAndServe();
+        }
+        if (maintenanceRequested && queue.isEmpty()) {
+            maintenanceRequested = false;
+            transitionTo(MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+        }
+        publishSnapshot();
+        return Set.of();
+    }
 
-            StopManager.StopResult next = stopManager.pollNext(currentFloor, direction);
-            if (next == null) {
-                // No real stops. Consider repositioning toward the parking floor —
-                // but do it ONE floor per loop iteration, not as a single blocking
-                // move, so a call arriving mid-reposition is picked up on the very
-                // next iteration instead of being ignored until we reach the lobby.
-                Integer parkFloor = parkingStrategy.parkingFloorFor(this, lobbyFloor);
-                if (parkFloor != null && parkFloor != currentFloor) {
-                    // We are physically moving during a reposition, so report the
-                    // true motion direction (not IDLE) — the dispatcher reads this
-                    // to decide car availability and same-direction preference.
-                    Direction motion = parkFloor > currentFloor ? Direction.UP : Direction.DOWN;
-                    direction = motion;
-                    if (!(state instanceof MovingState)) {
-                        setState(new MovingState());
-                    }
-                    stepOneFloor(motion);
-                    continue; // re-poll immediately: a new call may now be pending
-                }
-                // Genuinely nothing to do and already parked (or no parking policy).
-                if (!(state instanceof IdleState)) {
-                    direction = Direction.IDLE;
-                    setState(new IdleState());
-                }
-                waitOnLock();
-                continue;
-            }
+    Set<HallCall> openDoorsAndServe() {
+        boolean isFull = currentLoadKg >= maxLoadKg;
+        DirectionAwareLookQueue.ServedResult res = queue.serveFloor(currentFloor, direction, isFull);
+        CarState nextState = isOverloaded() ? OVERLOADED_STATE : DOORS_OPEN_STATE;
+        transitionTo(nextState, res.nextDirection(), DoorState.OPEN);
+        notifyCallServed(res.servedCalls());
+        publishSnapshot();
+        return res.servedCalls();
+    }
 
-            if (!(state instanceof MovingState)) {
-                setState(new MovingState());
+    Set<HallCall> closeDoorsAndAdvanceState() {
+        if (maintenanceRequested && queue.isEmpty()) {
+            maintenanceRequested = false;
+            transitionTo(MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+            publishSnapshot();
+            return Set.of();
+        }
+        Direction next = queue.computeNextDirection(currentFloor, direction);
+        if (next == Direction.UP) {
+            transitionTo(MOVING_UP_STATE, Direction.UP, DoorState.CLOSED);
+        } else if (next == Direction.DOWN) {
+            transitionTo(MOVING_DOWN_STATE, Direction.DOWN, DoorState.CLOSED);
+        } else if (maintenanceRequested) {
+            maintenanceRequested = false;
+            transitionTo(MAINTENANCE_STATE, Direction.IDLE, DoorState.CLOSED);
+        } else {
+            transitionTo(IDLE_STATE, Direction.IDLE, DoorState.CLOSED);
+        }
+        publishSnapshot();
+        return Set.of();
+    }
+
+    Set<HallCall> applyLoadChangeWhileStationary(int newLoadKg) {
+        this.currentLoadKg = Math.max(0, newLoadKg);
+        Set<HallCall> released = Set.of();
+        if (currentLoadKg > maxLoadKg) {
+            released = queue.releaseAllAssignedHallCalls();
+            transitionTo(OVERLOADED_STATE, direction, DoorState.OPEN);
+        } else if (currentLoadKg == maxLoadKg) {
+            released = queue.releaseAllAssignedHallCalls();
+            if (state == OVERLOADED_STATE) {
+                transitionTo(DOORS_OPEN_STATE, direction, DoorState.OPEN);
             }
-            direction = next.newDirection;
-            moveToward(next.floor, next.newDirection);
+        } else if (state == OVERLOADED_STATE) {
+            transitionTo(DOORS_OPEN_STATE, direction, DoorState.OPEN);
+        }
+        publishSnapshot();
+        return released;
+    }
+
+    Set<HallCall> applyLoadChangeWhileMoving(int newLoadKg) {
+        this.currentLoadKg = Math.max(0, newLoadKg);
+        Set<HallCall> released = Set.of();
+        if (currentLoadKg >= maxLoadKg) {
+            released = queue.releaseAllAssignedHallCalls();
+        }
+        publishSnapshot();
+        return released;
+    }
+
+    void transitionTo(CarState newState, Direction newDir, DoorState newDoorState) {
+        ElevatorState oldStatus = this.state.status();
+        DoorState oldDoor = this.doorState;
+        this.state = newState;
+        this.direction = newDir;
+        this.doorState = newDoorState;
+        if (oldDoor != newDoorState) {
+            notifyDoorChanged(newDoorState);
+        }
+        if (oldStatus != newState.status()) {
+            notifyStateChanged(oldStatus, newState.status());
         }
     }
 
-    // Move exactly one floor in the given direction, emitting an arrival event
-    // only if the floor we land on is an actual pending/target floor is handled
-    // by the caller — here we just advance the shaft one step. Used by the
-    // interruptible reposition path.
-    private void stepOneFloor(Direction motion) {
-        int step = motion == Direction.UP ? 1 : -1;
-        sleep(msPerFloor);
-        if (running) {
-            currentFloor += step;
-        }
+    void publishSnapshot() {
+        stateEpoch++;
+        snapshot = buildSnapshot();
     }
 
-    private void moveToward(int targetFloor, Direction dir) {
-        int step = Integer.compare(targetFloor, currentFloor);
-        while (currentFloor != targetFloor && running) {
-            sleep(msPerFloor);
-            currentFloor += step;
-            // Re-check StopManager on every intermediate floor so newly added
-            // on-the-way stops are served immediately instead of flown past.
-            if (currentFloor != targetFloor && stopManager.consumeIfPresent(currentFloor)) {
-                notifyArrival(currentFloor);
-            }
-        }
-        if (running) {
-            notifyArrival(currentFloor);
-        }
+    private CarSnapshot buildSnapshot() {
+        return new CarSnapshot(
+                carId, stateEpoch, currentFloor, direction, state.status(),
+                doorState, currentLoadKg, maxLoadKg, queue.totalPendingStops(),
+                minFloor, maxFloor);
     }
 
-    private void notifyArrival(int floor) {
+    private void notifyFloorChanged() {
         for (CarObserver o : observers) {
-            try {
-                o.onArrival(this, floor);
-            } catch (Throwable ignored) {
-                // Never let a faulty observer kill the car movement thread
-            }
+            try { o.onFloorChanged(carId, currentFloor, direction); } catch (Throwable ignored) {}
         }
     }
 
-    private void waitOnLock() {
-        synchronized (wakeLock) {
-            try {
-                wakeLock.wait(50); // small timeout so maintenance flags/shutdown are noticed promptly
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
+    private void notifyStateChanged(ElevatorState oldState, ElevatorState newState) {
+        for (CarObserver o : observers) {
+            try { o.onStateChanged(carId, oldState, newState); } catch (Throwable ignored) {}
         }
     }
 
-    private static void sleep(long ms) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+    private void notifyDoorChanged(DoorState newDoor) {
+        for (CarObserver o : observers) {
+            try { o.onDoorStateChanged(carId, newDoor); } catch (Throwable ignored) {}
         }
+    }
+
+    private void notifyCallServed(Set<HallCall> served) {
+        for (CarObserver o : observers) {
+            try { o.onCallServed(carId, currentFloor, served); } catch (Throwable ignored) {}
+        }
+    }
+}
+
+final class ActiveHallCall {
+    final HallCall key;
+    final long createdAtNanos;
+    volatile String assignedCarId;
+
+    ActiveHallCall(HallCall key, long createdAtNanos) {
+        this.key = key;
+        this.createdAtNanos = createdAtNanos;
     }
 }
 
 interface DispatchStrategy {
-    ElevatorCar selectCar(List<ElevatorCar> cars, int floor, Direction requestedDirection);
+    List<CarSnapshot> rankCandidates(List<CarSnapshot> snapshots, ActiveHallCall call, long nowNanos);
 }
 
-// Prefer a car already moving in the requested direction that hasn't passed the
-// call yet; otherwise the nearest idle car; otherwise the nearest car overall
-// (it will detour). A real system would weigh load and door-cycle time too —
-// this is deliberately the simplest heuristic that's still LOOK-aware.
-class NearestCarStrategy implements DispatchStrategy {
+final class NearestAlignedStrategy implements DispatchStrategy {
     @Override
-    public ElevatorCar selectCar(List<ElevatorCar> cars, int floor, Direction requestedDirection) {
-        ElevatorCar best = null;
-        int bestDistance = Integer.MAX_VALUE;
+    public List<CarSnapshot> rankCandidates(List<CarSnapshot> snapshots, ActiveHallCall call, long nowNanos) {
+        return snapshots.stream()
+                .filter(CarSnapshot::isAvailableForPickup)
+                .filter(c -> c.canServeFloor(call.key.floor()))
+                .sorted(Comparator
+                        .comparingInt((CarSnapshot c) -> score(c, call.key))
+                        .thenComparingInt(CarSnapshot::pendingStopCount))
+                .toList();
+    }
 
+    private int score(CarSnapshot car, HallCall call) {
+        int dist = Math.abs(car.currentFloor() - call.floor());
+        if (car.state() == ElevatorState.IDLE || car.direction() == Direction.IDLE) {
+            return dist;
+        }
+        int penalty;
+        if (car.direction() == Direction.UP) {
+            if (call.floor() >= car.currentFloor() && call.direction() == Direction.UP) penalty = 0;
+            else if (call.floor() >= car.currentFloor() && call.direction() == Direction.DOWN) penalty = 3;
+            else penalty = 6;
+        } else {
+            if (call.floor() <= car.currentFloor() && call.direction() == Direction.DOWN) penalty = 0;
+            else if (call.floor() <= car.currentFloor() && call.direction() == Direction.UP) penalty = 3;
+            else penalty = 6;
+        }
+        return dist + penalty;
+    }
+}
+
+final class EtaWithAgingStrategy implements DispatchStrategy {
+    private static final double SEC_PER_FLOOR = 2.0;
+    private static final double SEC_PER_STOP_DWELL = 9.0;
+    private static final double OPPOSITE_DIR_PENALTY = 20.0;
+    private static final double AGING_SLA_SECONDS = 45.0;
+
+    @Override
+    public List<CarSnapshot> rankCandidates(List<CarSnapshot> snapshots, ActiveHallCall call, long nowNanos) {
+        double waitedSec = (nowNanos - call.createdAtNanos) / 1_000_000_000.0;
+        double slaUrgency = Math.max(0.0, waitedSec - AGING_SLA_SECONDS);
+
+        return snapshots.stream()
+                .filter(CarSnapshot::isAvailableForPickup)
+                .filter(c -> c.canServeFloor(call.key.floor()))
+                .sorted(Comparator.comparingDouble(c -> score(c, call.key, slaUrgency)))
+                .toList();
+    }
+
+    private double score(CarSnapshot car, HallCall call, double slaUrgency) {
+        int dist = Math.abs(car.currentFloor() - call.floor());
+        double travel = dist * SEC_PER_FLOOR;
+        double stopCost = car.pendingStopCount() * SEC_PER_STOP_DWELL;
+
+        if (car.direction() == Direction.IDLE) {
+            return travel - (slaUrgency * 0.5);
+        }
+        boolean toward = (car.direction() == Direction.UP && call.floor() >= car.currentFloor())
+                || (car.direction() == Direction.DOWN && call.floor() <= car.currentFloor());
+        boolean sameDir = car.direction() == call.direction();
+        if (toward && sameDir) {
+            return travel + (stopCost * 0.5) - (slaUrgency * 0.25);
+        }
+        double effectivePenalty = Math.max(0.0, OPPOSITE_DIR_PENALTY - (slaUrgency * 0.5));
+        return travel + stopCost + effectivePenalty;
+    }
+}
+
+final class ElevatorSystem {
+    private final Map<String, ElevatorCar> carsById;
+    private final DispatchStrategy strategy;
+    private final LongSupplier clock;
+    private final int minFloor;
+    private final int maxFloor;
+    private final ConcurrentHashMap<HallCall, ActiveHallCall> activeHallCalls = new ConcurrentHashMap<>();
+
+    public ElevatorSystem(List<ElevatorCar> cars, DispatchStrategy strategy, LongSupplier clock) {
+        if (cars == null || cars.isEmpty()) throw new IllegalArgumentException("At least one car is required");
+        Map<String, ElevatorCar> map = new LinkedHashMap<>();
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
         for (ElevatorCar car : cars) {
-            if (car.getState() instanceof MaintenanceState) continue;
+            CarSnapshot snap = car.snapshot();
+            if (map.put(snap.carId(), car) != null) {
+                throw new IllegalArgumentException("Duplicate carId: " + snap.carId());
+            }
+            min = Math.min(min, snap.minFloor());
+            max = Math.max(max, snap.maxFloor());
+        }
+        this.carsById = Collections.unmodifiableMap(map);
+        this.strategy = Objects.requireNonNull(strategy);
+        this.clock = Objects.requireNonNull(clock);
+        this.minFloor = min;
+        this.maxFloor = max;
+    }
 
-            boolean sameDirectionAndNotPassed =
-                    car.getDirection() == requestedDirection &&
-                    ((requestedDirection == Direction.UP && car.getCurrentFloor() <= floor) ||
-                     (requestedDirection == Direction.DOWN && car.getCurrentFloor() >= floor));
+    public boolean submitHallCall(int floor, Direction direction) {
+        if (direction == null || direction == Direction.IDLE) {
+            throw new IllegalArgumentException("Hall call direction must be UP or DOWN");
+        }
+        if (floor < minFloor || floor > maxFloor) {
+            throw new IllegalArgumentException("Floor " + floor + " outside building range [" + minFloor + ", " + maxFloor + "]");
+        }
+        if (floor == maxFloor && direction == Direction.UP) {
+            throw new IllegalArgumentException("Cannot request UP at top floor " + maxFloor);
+        }
+        if (floor == minFloor && direction == Direction.DOWN) {
+            throw new IllegalArgumentException("Cannot request DOWN at bottom floor " + minFloor);
+        }
+        boolean anyOperational = carsById.values().stream()
+                .map(ElevatorCar::snapshot)
+                .anyMatch(s -> s.canServeFloor(floor) && s.state() != ElevatorState.MAINTENANCE);
+        if (!anyOperational) {
+            throw new IllegalStateException("No operational car available to serve floor " + floor);
+        }
 
-            int distance = Math.abs(car.getCurrentFloor() - floor);
-            if (sameDirectionAndNotPassed && distance < bestDistance) {
-                best = car;
-                bestDistance = distance;
+        HallCall key = new HallCall(floor, direction);
+        ActiveHallCall call = activeHallCalls.computeIfAbsent(key, k -> new ActiveHallCall(k, clock.getAsLong()));
+        tryAssign(call);
+        return true;
+    }
+
+    public boolean pressCabinButton(String carId, int targetFloor) {
+        ElevatorCar car = requireCar(carId);
+        return car.pressCabinButton(targetFloor);
+    }
+
+    public void onCarLoadChanged(String carId, int newLoadKg) {
+        ElevatorCar car = requireCar(carId);
+        requeueAndRedispatch(car.updateLoadKg(newLoadKg));
+    }
+
+    public void requestMaintenance(String carId) {
+        ElevatorCar car = requireCar(carId);
+        requeueAndRedispatch(car.requestMaintenance());
+    }
+
+    public void resumeService(String carId) {
+        ElevatorCar car = requireCar(carId);
+        car.resumeService();
+    }
+
+    public void stepAll() {
+        for (ElevatorCar car : carsById.values()) {
+            Set<HallCall> served = car.advanceOneStep();
+            served.forEach(activeHallCalls::remove);
+        }
+        activeHallCalls.values().stream()
+                .filter(c -> c.assignedCarId == null)
+                .sorted(Comparator.comparingLong(c -> c.createdAtNanos))
+                .forEach(this::tryAssign);
+    }
+
+    public int activeHallCallCount() { return activeHallCalls.size(); }
+
+    public CarSnapshot carSnapshot(String carId) { return requireCar(carId).snapshot(); }
+
+    private ElevatorCar requireCar(String carId) {
+        ElevatorCar car = carsById.get(carId);
+        if (car == null) throw new IllegalArgumentException("Unknown carId: " + carId);
+        return car;
+    }
+
+    private void requeueAndRedispatch(Set<HallCall> released) {
+        for (HallCall key : released) {
+            ActiveHallCall call = activeHallCalls.get(key);
+            if (call != null) {
+                synchronized (call) { call.assignedCarId = null; }
+                tryAssign(call);
             }
         }
-        if (best != null) return best;
+    }
 
-        for (ElevatorCar car : cars) {
-            if (car.getState() instanceof MaintenanceState) continue;
-            if (car.getDirection() == Direction.IDLE) {
-                int distance = Math.abs(car.getCurrentFloor() - floor);
-                if (distance < bestDistance) {
-                    best = car;
-                    bestDistance = distance;
+    private void tryAssign(ActiveHallCall call) {
+        synchronized (call) {
+            if (call.assignedCarId != null || activeHallCalls.get(call.key) != call) {
+                return;
+            }
+            long now = clock.getAsLong();
+            List<CarSnapshot> snapshots = carsById.values().stream()
+                    .map(ElevatorCar::snapshot)
+                    .toList();
+            List<CarSnapshot> ranked = strategy.rankCandidates(snapshots, call, now);
+
+            for (CarSnapshot candidate : ranked) {
+                ElevatorCar car = carsById.get(candidate.carId());
+                if (car.tryAcceptHallCall(call.key, candidate.stateEpoch())) {
+                    call.assignedCarId = candidate.carId();
+                    return;
                 }
             }
         }
-        if (best != null) return best;
-
-        for (ElevatorCar car : cars) {
-            if (car.getState() instanceof MaintenanceState) continue;
-            int distance = Math.abs(car.getCurrentFloor() - floor);
-            if (distance < bestDistance) {
-                best = car;
-                bestDistance = distance;
-            }
-        }
-        return best;
-    }
-}
-
-class Building {
-    private final List<ElevatorCar> cars = new ArrayList<>();
-    private final DispatchStrategy dispatchStrategy;
-
-    public Building(DispatchStrategy dispatchStrategy) {
-        this.dispatchStrategy = dispatchStrategy;
-    }
-
-    public void addCar(ElevatorCar car) {
-        cars.add(car);
-        car.start();
-    }
-
-    public List<ElevatorCar> getCars() { return cars; }
-
-    public void submitHallCall(int floor, Direction requestedDirection) {
-        ElevatorCar chosen = dispatchStrategy.selectCar(cars, floor, requestedDirection);
-        if (chosen == null) throw new IllegalStateException("No car available to serve this call");
-        chosen.addHallCall(floor, requestedDirection);
-    }
-
-    public void shutdown() {
-        for (ElevatorCar car : cars) car.stop();
     }
 }

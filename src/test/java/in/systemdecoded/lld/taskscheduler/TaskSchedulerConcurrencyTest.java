@@ -27,7 +27,7 @@ class TaskSchedulerConcurrencyTest {
         AtomicInteger executionCount = new AtomicInteger();
 
         // Schedule a far-future task and cancel it to verify cancellation + preemption
-        String cancelledId = scheduler.scheduleOneShot(executionCount::incrementAndGet, Duration.ofSeconds(30));
+        String cancelledId = scheduler.scheduleOneShot(executionCount::incrementAndGet, Duration.ofSeconds(30)).getTaskId();
         assertTrue(scheduler.cancel(cancelledId));
 
         try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {

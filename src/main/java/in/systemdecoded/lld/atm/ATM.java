@@ -29,6 +29,12 @@ interface DispenserHardware {
     DispenseOutcome ejectNotes(Map<NoteType, Integer> breakdown);
 }
 
+class TransientBankException extends RuntimeException {
+    TransientBankException(String message) {
+        super(message);
+    }
+}
+
 class CashDispenser {
     private final EnumMap<NoteType, Integer> stock = new EnumMap<>(NoteType.class);
     private final List<NoteType> descDenoms;
@@ -36,9 +42,14 @@ class CashDispenser {
     private final DispenserHardware hardware;
 
     public CashDispenser(Map<NoteType, Integer> initialStock, DispenserHardware hardware) {
-        this.hardware = Objects.requireNonNull(hardware);
+        Objects.requireNonNull(initialStock, "initialStock");
+        this.hardware = Objects.requireNonNull(hardware, "hardware");
         for (NoteType t : NoteType.values()) {
-            this.stock.put(t, Math.max(0, initialStock.getOrDefault(t, 0)));
+            int count = initialStock.getOrDefault(t, 0);
+            if (count < 0) {
+                throw new IllegalArgumentException("Negative stock for " + t);
+            }
+            this.stock.put(t, count);
         }
         this.descDenoms = Arrays.stream(NoteType.values())
                 .sorted(Comparator.comparingInt((NoteType t) -> t.value).reversed())
@@ -46,31 +57,50 @@ class CashDispenser {
         this.minDenom = descDenoms.getLast().value;
     }
 
-    // Pure feasibility check: handles non-canonical denominations (e.g., 500 + 200 for 600)
+    // Pure feasibility check: handles non-canonical denominations (e.g., 500 + 200 for 600).
     public synchronized Map<NoteType, Integer> planDispense(long amount) {
         if (amount <= 0 || amount % minDenom != 0) {
             throw new IllegalArgumentException("Amount must be a positive multiple of " + minDenom);
         }
+
+        int n = descDenoms.size();
+        int[] avail = new int[n];
+        long[] suffixMax = new long[n + 1];
+        int availableGcd = 0;
+
+        for (int i = n - 1; i >= 0; i--) {
+            NoteType note = descDenoms.get(i);
+            avail[i] = stock.getOrDefault(note, 0);
+            if (avail[i] > 0) {
+                availableGcd = gcd(availableGcd, note.value);
+            }
+            suffixMax[i] = Math.addExact(suffixMax[i + 1], Math.multiplyExact((long) avail[i], note.value));
+        }
+
+        if (amount > suffixMax[0] || availableGcd == 0 || amount % availableGcd != 0) {
+            throw new IllegalStateException("Cannot dispense exact amount with available notes");
+        }
+
         EnumMap<NoteType, Integer> plan = new EnumMap<>(NoteType.class);
-        if (!searchExact(0, amount, plan)) {
+        if (!searchExact(0, amount, avail, suffixMax, plan)) {
             throw new IllegalStateException("Cannot dispense exact amount with available notes");
         }
         return Map.copyOf(plan);
     }
 
-    private boolean searchExact(int idx, long remaining, EnumMap<NoteType, Integer> plan) {
+    private boolean searchExact(int idx, long remaining, int[] avail, long[] suffixMax,
+                                EnumMap<NoteType, Integer> plan) {
         if (remaining == 0) return true;
-        if (idx == descDenoms.size()) return false;
+        if (idx == descDenoms.size() || remaining > suffixMax[idx]) return false;
 
         NoteType note = descDenoms.get(idx);
-        int available = stock.getOrDefault(note, 0);
-        int maxUse = (int) Math.min(available, remaining / note.value);
+        int maxUse = (int) Math.min(avail[idx], remaining / note.value);
 
-        // Try largest count first (minimizes note count) and backtrack if remainder is unmakeable
+        // Try largest count first (minimizes note count) and backtrack if remainder is unmakeable.
         for (int use = maxUse; use >= 0; use--) {
             if (use > 0) plan.put(note, use);
             else plan.remove(note);
-            if (searchExact(idx + 1, remaining - (long) use * note.value, plan)) {
+            if (searchExact(idx + 1, remaining - (long) use * note.value, avail, suffixMax, plan)) {
                 return true;
             }
         }
@@ -78,7 +108,17 @@ class CashDispenser {
         return false;
     }
 
+    private static int gcd(int a, int b) {
+        while (b != 0) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+
     public synchronized DispenseOutcome dispense(Map<NoteType, Integer> breakdown) {
+        Objects.requireNonNull(breakdown, "breakdown");
         for (Map.Entry<NoteType, Integer> entry : breakdown.entrySet()) {
             if (stock.getOrDefault(entry.getKey(), 0) < entry.getValue()) {
                 return new DispenseOutcome.FailedNoCashMoved(
@@ -96,14 +136,23 @@ class CashDispenser {
 
     private void subtractStock(Map<NoteType, Integer> dispensed) {
         for (Map.Entry<NoteType, Integer> entry : dispensed.entrySet()) {
-            stock.put(entry.getKey(), Math.max(0, stock.getOrDefault(entry.getKey(), 0) - entry.getValue()));
+            int count = entry.getValue();
+            int current = stock.getOrDefault(entry.getKey(), 0);
+            if (count < 0 || count > current) {
+                throw new IllegalStateException("Hardware dispensed invalid count for " + entry.getKey());
+            }
+            stock.put(entry.getKey(), current - count);
         }
     }
 
     public synchronized void refill(Map<NoteType, Integer> addedNotes) {
+        Objects.requireNonNull(addedNotes, "addedNotes");
         for (Map.Entry<NoteType, Integer> entry : addedNotes.entrySet()) {
+            if (entry.getValue() < 0) {
+                throw new IllegalArgumentException("Negative refill for " + entry.getKey());
+            }
             if (entry.getValue() > 0) {
-                stock.put(entry.getKey(), stock.getOrDefault(entry.getKey(), 0) + entry.getValue());
+                stock.put(entry.getKey(), Math.addExact(stock.getOrDefault(entry.getKey(), 0), entry.getValue()));
             }
         }
     }
@@ -174,18 +223,20 @@ class InMemoryBankService implements BankService {
 
     public void registerCard(String cardId, String pin, String accountId,
                              long initialBalance, long dailyLimit) {
-        cardPins.put(cardId, pin);
-        cardToAccount.put(cardId, accountId);
+        cardPins.put(requireNonBlank(cardId, "cardId"), requireNonBlank(pin, "pin"));
+        cardToAccount.put(cardId, requireNonBlank(accountId, "accountId"));
         accounts.putIfAbsent(accountId, new Account(initialBalance, dailyLimit));
     }
 
     @Override
     public boolean validatePin(String cardId, String pin) {
-        return pin != null && pin.equals(cardPins.get(cardId));
+        if (cardId == null || pin == null) return false;
+        return pin.equals(cardPins.get(cardId));
     }
 
     @Override
     public String getAccountId(String cardId) {
+        if (cardId == null) return null;
         return cardToAccount.get(cardId);
     }
 
@@ -202,15 +253,24 @@ class InMemoryBankService implements BankService {
 
     @Override
     public String holdFunds(String txId, String accountId, long amount) {
+        requireNonBlank(txId, "txId");
+        requireNonBlank(accountId, "accountId");
         if (amount <= 0) throw new IllegalArgumentException("Amount must be positive");
+
         Hold existing = holdsByTxId.get(txId);
-        if (existing != null) return existing.holdId;
+        if (existing != null) {
+            verifySameHoldParams(existing, accountId, amount);
+            return existing.holdId;
+        }
 
         Account acc = requireAccount(accountId);
         acc.lock.lock();
         try {
             existing = holdsByTxId.get(txId);
-            if (existing != null) return existing.holdId;
+            if (existing != null) {
+                verifySameHoldParams(existing, accountId, amount);
+                return existing.holdId;
+            }
 
             if (acc.availableBalance() < amount) {
                 throw new IllegalStateException("Insufficient available balance");
@@ -231,7 +291,11 @@ class InMemoryBankService implements BankService {
 
     @Override
     public void commitHold(String txId, String holdId) {
+        requireNonBlank(txId, "txId");
         Hold hold = requireHold(holdId);
+        if (!hold.txId.equals(txId)) {
+            throw new IllegalArgumentException("txId mismatch for hold " + holdId);
+        }
         Account acc = requireAccount(hold.accountId);
         acc.lock.lock();
         try {
@@ -250,7 +314,11 @@ class InMemoryBankService implements BankService {
 
     @Override
     public void releaseHold(String txId, String holdId) {
+        requireNonBlank(txId, "txId");
         Hold hold = requireHold(holdId);
+        if (!hold.txId.equals(txId)) {
+            throw new IllegalArgumentException("txId mismatch for hold " + holdId);
+        }
         Account acc = requireAccount(hold.accountId);
         acc.lock.lock();
         try {
@@ -268,6 +336,19 @@ class InMemoryBankService implements BankService {
     public boolean hasOpenHold(String holdId) {
         Hold h = holdsById.get(holdId);
         return h != null && h.status == HoldStatus.OPEN;
+    }
+
+    private static void verifySameHoldParams(Hold existing, String accountId, long amount) {
+        if (!existing.accountId.equals(accountId) || existing.amount != amount) {
+            throw new IllegalArgumentException("Idempotency conflict for txId " + existing.txId);
+        }
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be null or blank");
+        }
+        return value;
     }
 
     private Account requireAccount(String accountId) {
@@ -323,7 +404,7 @@ class InMemorySettlementOutbox implements SettlementOutbox {
                     markResolved(item.txId());
                 }
                 case PARTIAL_JAM_AUDIT -> {
-                    // Requires technician/operator reconciliation before resolving
+                    // Requires technician/operator reconciliation before resolving.
                 }
             }
         }
@@ -344,6 +425,9 @@ interface ATMState {
 final class IdleState implements ATMState {
     @Override
     public void insertCard(ATM atm, String cardId) {
+        if (cardId == null || cardId.isBlank()) {
+            throw new IllegalArgumentException("cardId must not be null or blank");
+        }
         atm.reset();
         atm.setCardId(cardId);
         atm.touchActivity();
@@ -418,10 +502,10 @@ final class PinValidatedState implements ATMState {
     @Override
     public void requestWithdrawal(ATM atm, long amount) {
         atm.touchActivity();
-        // 1. Pure local feasibility check (no network call, no state mutated)
+        // 1. Pure local feasibility check (no network call, no state mutated).
         Map<NoteType, Integer> breakdown = atm.getCashDispenser().planDispense(amount);
 
-        // 2. Authoritative atomic check + reservation on the bank side
+        // 2. Authoritative atomic check + reservation on the bank side.
         String txId = UUID.randomUUID().toString();
         String holdId = atm.getBank().holdFunds(txId, atm.getAccountId(), amount);
 
@@ -469,8 +553,8 @@ final class WithdrawingState implements ATMState {
                 try {
                     atm.getBank().commitHold(txId, holdId);
                     atm.getOutbox().markResolved(txId);
-                } catch (Exception transientError) {
-                    // Outbox worker retries commitHold(txId, holdId) idempotently
+                } catch (TransientBankException transientError) {
+                    // Outbox worker retries commitHold(txId, holdId) idempotently.
                 }
             }
             case DispenseOutcome.FailedNoCashMoved f -> {
@@ -480,8 +564,8 @@ final class WithdrawingState implements ATMState {
                 try {
                     atm.getBank().releaseHold(txId, holdId);
                     atm.getOutbox().markResolved(txId);
-                } catch (Exception transientError) {
-                    // Outbox worker retries releaseHold(txId, holdId) idempotently
+                } catch (TransientBankException transientError) {
+                    // Outbox worker retries releaseHold(txId, holdId) idempotently.
                 }
                 throw new IllegalStateException("Dispense failed (" + f.reason() + "); no funds debited");
             }
@@ -536,10 +620,10 @@ public class ATM {
 
     public ATM(CashDispenser cashDispenser, BankService bank,
                CardReader cardReader, SettlementOutbox outbox) {
-        this.cashDispenser = Objects.requireNonNull(cashDispenser);
-        this.bank = Objects.requireNonNull(bank);
-        this.cardReader = Objects.requireNonNull(cardReader);
-        this.outbox = Objects.requireNonNull(outbox);
+        this.cashDispenser = Objects.requireNonNull(cashDispenser, "cashDispenser");
+        this.bank = Objects.requireNonNull(bank, "bank");
+        this.cardReader = Objects.requireNonNull(cardReader, "cardReader");
+        this.outbox = Objects.requireNonNull(outbox, "outbox");
     }
 
     public synchronized void insertCard(String cardId) { currentState.insertCard(this, cardId); }

@@ -6,20 +6,26 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
-import java.util.function.Predicate;
 
 enum FsErrorCode { ENOENT, ENOTDIR, EISDIR, EEXIST, EINVAL, ENOSPC, EPERM }
 
 final class FsException extends RuntimeException {
     final FsErrorCode code;
+
     FsException(FsErrorCode code, String msg) {
         super(code + ": " + msg);
         this.code = code;
     }
+
+    FsErrorCode code() {
+        return code;
+    }
 }
 
+record NodeMeta(String name, DirectoryNode parent) {}
+
 sealed interface FsNode permits FileNode, DirectoryNode {
-    long inodeId();            // Immutable ID for deadlock-free lock ordering
+    long inodeId();
     String name();
     DirectoryNode parent();
     boolean isDirectory();
@@ -29,29 +35,25 @@ sealed interface FsNode permits FileNode, DirectoryNode {
 
 final class FileNode implements FsNode {
     private final long inodeId;
-    private volatile String name;
-    private volatile DirectoryNode parent;
+    private volatile NodeMeta meta;
     private volatile boolean deleted = false;
 
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
-    // Amortized O(1) append + exact UTF-8 byte storage (fixes O(N^2) String concat & char-length bug)
     private ByteArrayOutputStream buffer = new ByteArrayOutputStream();
 
     FileNode(long inodeId, String name, DirectoryNode parent) {
         this.inodeId = inodeId;
-        this.name = Objects.requireNonNull(name);
-        this.parent = Objects.requireNonNull(parent);
+        this.meta = new NodeMeta(Objects.requireNonNull(name), Objects.requireNonNull(parent));
     }
 
     @Override public long inodeId() { return inodeId; }
-    @Override public String name() { return name; }
-    @Override public DirectoryNode parent() { return parent; }
+    @Override public String name() { return meta.name(); }
+    @Override public DirectoryNode parent() { return meta.parent(); }
     @Override public boolean isDirectory() { return false; }
     @Override public boolean isDeleted() { return deleted; }
 
     void relocate(String newName, DirectoryNode newParent) {
-        this.name = newName;
-        this.parent = newParent;
+        this.meta = new NodeMeta(Objects.requireNonNull(newName), Objects.requireNonNull(newParent));
     }
 
     long markDeletedAndGetFreedBytes() {
@@ -71,7 +73,7 @@ final class FileNode implements FsNode {
     public long sizeBytes() {
         rwLock.readLock().lock();
         try {
-            return buffer.size();
+            return deleted ? 0L : buffer.size();
         } finally {
             rwLock.readLock().unlock();
         }
@@ -80,7 +82,7 @@ final class FileNode implements FsNode {
     String readUtf8() {
         rwLock.readLock().lock();
         try {
-            if (deleted) throw new FsException(FsErrorCode.ENOENT, "File was deleted: " + name);
+            if (deleted) throw new FsException(FsErrorCode.ENOENT, "File was deleted: " + meta.name());
             return buffer.toString(StandardCharsets.UTF_8);
         } finally {
             rwLock.readLock().unlock();
@@ -88,12 +90,15 @@ final class FileNode implements FsNode {
     }
 
     long writeUtf8(String text, boolean append, AtomicLong totalBytes, long maxTotalBytes) {
-        byte[] bytes = Objects.requireNonNull(text).getBytes(StandardCharsets.UTF_8);
+        if (text == null) {
+            throw new FsException(FsErrorCode.EINVAL, "File content cannot be null");
+        }
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         rwLock.writeLock().lock();
         try {
-            if (deleted) throw new FsException(FsErrorCode.ENOENT, "File was deleted: " + name);
+            if (deleted) throw new FsException(FsErrorCode.ENOENT, "File was deleted: " + meta.name());
             long oldSize = buffer.size();
-            long newSize = append ? oldSize + bytes.length : bytes.length;
+            long newSize = append ? oldSize + bytes.length : (long) bytes.length;
             long delta = newSize - oldSize;
 
             if (delta > 0 && !tryReserveQuota(totalBytes, maxTotalBytes, delta)) {
@@ -115,7 +120,7 @@ final class FileNode implements FsNode {
     private static boolean tryReserveQuota(AtomicLong used, long max, long delta) {
         while (true) {
             long cur = used.get();
-            if (cur + delta > max) return false;
+            if (delta > max - cur) return false;
             if (used.compareAndSet(cur, cur + delta)) return true;
         }
     }
@@ -123,8 +128,7 @@ final class FileNode implements FsNode {
 
 final class DirectoryNode implements FsNode {
     private final long inodeId;
-    private volatile String name;
-    private volatile DirectoryNode parent; // null only for root
+    private volatile NodeMeta meta; // parent is null only for root
     private volatile boolean deleted = false;
 
     final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
@@ -132,30 +136,32 @@ final class DirectoryNode implements FsNode {
 
     DirectoryNode(long inodeId, String name, DirectoryNode parent) {
         this.inodeId = inodeId;
-        this.name = Objects.requireNonNull(name);
-        this.parent = parent;
+        this.meta = new NodeMeta(Objects.requireNonNull(name), parent);
     }
 
     @Override public long inodeId() { return inodeId; }
-    @Override public String name() { return name; }
-    @Override public DirectoryNode parent() { return parent == null ? this : parent; }
+    @Override public String name() { return meta.name(); }
+    @Override public DirectoryNode parent() {
+        DirectoryNode p = meta.parent();
+        return p == null ? this : p;
+    }
     @Override public boolean isDirectory() { return true; }
     @Override public boolean isDeleted() { return deleted; }
 
     void relocate(String newName, DirectoryNode newParent) {
-        this.name = newName;
-        this.parent = newParent;
+        this.meta = new NodeMeta(Objects.requireNonNull(newName), Objects.requireNonNull(newParent));
     }
 
     void requireNotDeleted() {
         if (deleted) {
-            throw new FsException(FsErrorCode.ENOENT, "Directory was removed: " + name);
+            throw new FsException(FsErrorCode.ENOENT, "Directory was removed: " + meta.name());
         }
     }
 
     List<FsNode> snapshotChildren() {
         rwLock.readLock().lock();
         try {
+            if (deleted) return List.of();
             return new ArrayList<>(children.values());
         } finally {
             rwLock.readLock().unlock();
@@ -175,7 +181,7 @@ final class DirectoryNode implements FsNode {
         rwLock.readLock().lock();
         try {
             requireNotDeleted();
-            return new ArrayList<>(children.keySet());
+            return Collections.unmodifiableList(new ArrayList<>(children.keySet()));
         } finally {
             rwLock.readLock().unlock();
         }
@@ -194,7 +200,7 @@ final class DirectoryNode implements FsNode {
     DirectoryNode getOrCreateSubdir(String dirName, AtomicLong inodeSeq) {
         rwLock.writeLock().lock();
         try {
-            requireNotDeleted(); // Prevents silent writes into an rm()'d ghost subtree
+            requireNotDeleted();
             FsNode existing = children.get(dirName);
             if (existing == null) {
                 DirectoryNode dir = new DirectoryNode(inodeSeq.incrementAndGet(), dirName, this);
@@ -229,6 +235,19 @@ final class DirectoryNode implements FsNode {
         }
     }
 
+    void tryMarkDeletedIfEmpty() {
+        rwLock.writeLock().lock();
+        try {
+            requireNotDeleted();
+            if (!children.isEmpty()) {
+                throw new FsException(FsErrorCode.EEXIST, "Destination directory is not empty: " + meta.name());
+            }
+            deleted = true;
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
     long markSubtreeDeleted() {
         List<FsNode> kids;
         rwLock.writeLock().lock();
@@ -255,8 +274,7 @@ final class InMemoryFileSystem {
     private final AtomicLong totalBytes = new AtomicLong(0);
     private final long maxTotalBytes;
 
-    // Linux VFS-style rename mutex: serializes directory moves so two concurrent
-    // mv("/a", "/b/a") & mv("/b", "/a/b") calls can NEVER form a disconnected cycle.
+    // VFS-style rename mutex: prevents two concurrent mv() calls from creating cycles.
     private final ReentrantLock dirRenameLock = new ReentrantLock();
 
     InMemoryFileSystem(long maxTotalBytes) {
@@ -267,7 +285,10 @@ final class InMemoryFileSystem {
     List<String> ls(String path) {
         FsNode node = resolve(path);
         if (node == null) throw new FsException(FsErrorCode.ENOENT, "Path does not exist: " + path);
-        if (node instanceof FileNode file) return List.of(file.name());
+        if (node instanceof FileNode file) {
+            if (file.isDeleted()) throw new FsException(FsErrorCode.ENOENT, "Path does not exist: " + path);
+            return List.of(file.name());
+        }
         return ((DirectoryNode) node).listNames();
     }
 
@@ -279,9 +300,8 @@ final class InMemoryFileSystem {
     }
 
     void writeFile(String path, String content, boolean append) {
-        if (path != null && path.length() > 1 && path.endsWith("/")) {
-            throw new FsException(FsErrorCode.EISDIR, "File path cannot end with '/': " + path);
-        }
+        rejectDirectorySuffixOnFileOp(path);
+        if (content == null) throw new FsException(FsErrorCode.EINVAL, "File content cannot be null");
         List<String> segs = parseNormalizedSegments(path);
         if (segs.isEmpty()) throw new FsException(FsErrorCode.EISDIR, "Cannot write to root");
 
@@ -294,9 +314,7 @@ final class InMemoryFileSystem {
     }
 
     String readFile(String path) {
-        if (path != null && path.length() > 1 && path.endsWith("/")) {
-            throw new FsException(FsErrorCode.EISDIR, "File path cannot end with '/': " + path);
-        }
+        rejectDirectorySuffixOnFileOp(path);
         FsNode node = resolve(path);
         if (node == null) throw new FsException(FsErrorCode.ENOENT, "Path does not exist: " + path);
         if (!(node instanceof FileNode file)) throw new FsException(FsErrorCode.EISDIR, "Not a file: " + path);
@@ -309,7 +327,9 @@ final class InMemoryFileSystem {
         return node.sizeBytes();
     }
 
-    long totalUsedBytes() { return totalBytes.get(); }
+    long totalUsedBytes() {
+        return totalBytes.get();
+    }
 
     boolean rm(String path) {
         List<String> segs = parseNormalizedSegments(path);
@@ -351,7 +371,6 @@ final class InMemoryFileSystem {
                 throw new FsException(FsErrorCode.ENOENT, "Source or destination parent missing");
             }
 
-            // Lock srcParent & dstParent by IMMUTABLE inodeId (never mutable path string)
             lockParentsByInode(srcParent, dstParent, () -> {
                 srcParent.requireNotDeleted();
                 dstParent.requireNotDeleted();
@@ -371,16 +390,14 @@ final class InMemoryFileSystem {
                     if (existingDst.isDirectory() != srcNode.isDirectory()) {
                         throw new FsException(FsErrorCode.EEXIST, "Cannot overwrite file/dir with mismatched type");
                     }
-                    if (existingDst instanceof DirectoryNode existingDir && !existingDir.children.isEmpty()) {
-                        throw new FsException(FsErrorCode.EEXIST, "Destination directory is not empty");
+                    if (existingDst instanceof DirectoryNode existingDir) {
+                        existingDir.tryMarkDeletedIfEmpty();
                     }
                 }
 
                 srcParent.children.remove(srcName);
                 if (existingDst instanceof FileNode oldFile) {
                     totalBytes.addAndGet(-oldFile.markDeletedAndGetFreedBytes());
-                } else if (existingDst instanceof DirectoryNode oldDir) {
-                    oldDir.markSubtreeDeleted();
                 }
 
                 if (srcNode instanceof FileNode f) f.relocate(dstName, dstParent);
@@ -392,36 +409,9 @@ final class InMemoryFileSystem {
         }
     }
 
-    String getFullPath(FsNode node) {
-        if (node == root) return "/";
-        List<String> segs = new ArrayList<>();
-        FsNode curr = node;
-        while (curr != null && curr != root) {
-            if (curr.isDeleted()) throw new FsException(FsErrorCode.ENOENT, "Node was deleted");
-            segs.add(curr.name());
-            DirectoryNode p = curr.parent();
-            if (p == curr) break;
-            curr = p;
-        }
-        Collections.reverse(segs);
-        return "/" + String.join("/", segs);
-    }
-
-    List<String> find(String startPath, Predicate<FsNode> filter) {
-        FsNode start = resolve(startPath);
-        if (start == null) throw new FsException(FsErrorCode.ENOENT, "Path not found: " + startPath);
-        List<String> matches = new ArrayList<>();
-        String base = start == root ? "" : normalizePathString(startPath);
-        walk(start, base, filter, matches);
-        return matches;
-    }
-
-    private void walk(FsNode node, String fullPath, Predicate<FsNode> filter, List<String> out) {
-        if (filter.test(node)) out.add(fullPath.isEmpty() ? "/" : fullPath);
-        if (node instanceof DirectoryNode dir) {
-            for (FsNode child : dir.snapshotChildren()) {
-                walk(child, fullPath + "/" + child.name(), filter, out);
-            }
+    private static void rejectDirectorySuffixOnFileOp(String path) {
+        if (path != null && path.length() > 1 && (path.endsWith("/") || path.endsWith("/."))) {
+            throw new FsException(FsErrorCode.EISDIR, "File path cannot end with '/' or '/.': " + path);
         }
     }
 
@@ -445,6 +435,9 @@ final class InMemoryFileSystem {
     private static boolean isAncestor(DirectoryNode candidate, DirectoryNode node) {
         DirectoryNode curr = node;
         while (curr != null) {
+            if (curr.isDeleted()) {
+                throw new FsException(FsErrorCode.ENOENT, "Ancestor directory was removed");
+            }
             if (curr == candidate) return true;
             DirectoryNode p = curr.parent();
             if (p == curr) break;
@@ -471,11 +464,6 @@ final class InMemoryFileSystem {
             if (curr == null) return null;
         }
         return curr;
-    }
-
-    private static String normalizePathString(String path) {
-        List<String> segs = parseNormalizedSegments(path);
-        return segs.isEmpty() ? "/" : "/" + String.join("/", segs);
     }
 
     static List<String> parseNormalizedSegments(String path) {

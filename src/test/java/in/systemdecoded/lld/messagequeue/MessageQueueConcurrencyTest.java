@@ -1,5 +1,6 @@
 package in.systemdecoded.lld.messagequeue;
 
+import in.systemdecoded.lld.messagequeue.MessageQueueSystem.*;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
@@ -17,9 +18,9 @@ class MessageQueueConcurrencyTest {
 
     @Test
     void lockFreePartitionAppendProducesGapFreeUniqueOffsetsUnder64Producers() throws InterruptedException {
-        Topic topic = new Topic("orders", 1, new KeyHashPartitionStrategy());
+        MessageBroker broker = new MessageBroker();
+        Topic topic = broker.createTopic("orders", 1, new KeyHashPartitionStrategy());
         Producer producer = new Producer(topic);
-        Partition partition = topic.partitions.get(0);
 
         int threads = 64;
         int perThread = 20;
@@ -34,8 +35,8 @@ class MessageQueueConcurrencyTest {
                     try {
                         start.await();
                         for (int i = 0; i < perThread; i++) {
-                            long[] res = producer.send("k-" + tid, "val-" + tid + "-" + i);
-                            assertTrue(offsets.add(res[1]), "Duplicate offset generated!");
+                            ProduceResult res = producer.send("k-" + tid, "val-" + tid + "-" + i);
+                            assertTrue(offsets.add(res.offset()), "Duplicate offset generated!");
                         }
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
@@ -50,13 +51,13 @@ class MessageQueueConcurrencyTest {
 
         assertEquals(threads * perThread, offsets.size());
 
-        // ConsumerGroup generation fencing test
-        Topic multiPart = new Topic("events", 4, new KeyHashPartitionStrategy());
-        ConsumerGroup group = new ConsumerGroup("workers", multiPart);
+        Topic multiPart = broker.createTopic("events", 4, new KeyHashPartitionStrategy());
+        Producer ep = broker.createProducer("events");
+        for (int i = 0; i < 8; i++) ep.send("k" + i, "v" + i);
+        ConsumerGroup group = broker.createConsumerGroup("workers", "events", new RoundRobinRebalanceStrategy());
         long gen1 = group.join("c1");
-        long gen2 = group.join("c2"); // triggers rebalance -> gen2 > gen1
+        long gen2 = group.join("c2");
         assertTrue(gen2 > gen1);
-        // Stale gen1 commit must be fenced off
-        assertFalse(group.commit("c1", gen1, 0, 1L));
+        assertFalse(group.commitOffset("c1", gen1, 0, 1L));
     }
 }
